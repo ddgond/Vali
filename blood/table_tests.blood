@@ -1,0 +1,88 @@
+namespace vali.table
+
+/// One record from Austria's Vienna file.
+const RECORD: [u8; 182] = b"\x0a\xb3\x01\x08\xb9\xcc\x8e\xdd\x1c\x11\xde\xe1\x1b\xaf\xe5\x12\x48\x40\x19\x30\x43\x88\xd0\xad\x76\x30\x40\x22\x56\x0a\x16\x45\x39\x67\x41\x76\x2d\x58\x4b\x45\x67\x68\x58\x6b\x6c\x49\x67\x4c\x50\x6e\x6d\x67\x51\x11\xf2\x70\x6f\x63\xe6\x12\x48\x40\x19\x98\x3e\x41\x8d\xae\x76\x30\x40\x21\x48\xe1\x7a\x14\xae\x27\x5e\x40\x2a\x02\x41\x54\x32\x0b\x08\xe6\xa7\xe8\xda\xa0\xfc\xcb\x3f\x10\x05\x38\xea\x0f\x40\x04\x48\xac\x02\x50\x02\x58\xad\x01\x60\x07\x70\x80\x40\x2a\x35\x10\x02\x18\x13\x20\x42\x28\x04\x30\x09\x38\x0c\x40\x13\x48\x34\x58\x02\x6a\x07\x61\x73\x70\x68\x61\x6c\x74\x70\x02\x80\x01\x04\x90\x01\xcf\x07\x98\x01\xb1\x01\xa0\x01\xbc\xcd\x90\x06\xa0\x01\xa0\x84\xeb\x89\x03\x32\x0a\x0a\x02\x41\x54\x12\x04\x41\x54\x2d\x39"
+
+test "a whole record is read" {
+    let l = read_location(RECORD, 0)
+    assert l.node == 7711467065
+    assert l.pano_id == "E9gAv-XKEghXklIgLPnmgQ"
+    assert l.country == "AT"
+    assert l.subdivision == "AT-9"
+    assert l.county == ""
+    assert l.surface == "asphalt"
+    assert l.ways == "12854972|825934368"
+    assert l.number(.Year) == 2026
+    assert l.number(.Month) == 4
+    assert l.number(.Heading) == 121
+    assert l.number(.DrivingDirectionAngle) == 300
+    assert l.number(.ArrowCount) == 2
+    assert l.number(.Elevation) == 173
+    assert l.number(.DescriptionLength) == 7
+    assert l.number(.ResolutionHeight) == 8192
+    assert l.number(.Buildings10) == 0
+    assert l.number(.Buildings25) == 2
+    assert l.number(.Buildings200) == 66
+    assert l.number(.Roads0) == 2
+    assert l.number(.Roads200) == 52
+    assert l.number(.Tunnels200) == 2
+    assert l.number(.HighwayType) == 4
+    assert l.number(.HighwayTypeCount) == 1
+    assert l.number(.ClosestCoast) == NONE
+    assert l.number(.ClosestRiver) == 975
+    assert l.number(.ClosestRailway) == 177
+    assert l.number(.IsScout) == 0
+}
+
+test "a table has the columns its schema asks for" {
+    let s = Schema {}
+    let asphalt = s.text("asphalt")
+    let year = s.int_column(.Property(.Year))
+    let coast = s.int_column(.Property(.ClosestCoast))
+    let surface = s.int_column(.Property(.Surface))
+    let count = s.int_column(.Property(.HighwayTypeCount))
+    let way = s.int_column(.Property(.WayId))
+    let country = s.int_column(.Property(.CountryCode))
+    let county = s.int_column(.Property(.County))
+    let lat = s.real_column(.Property(.Lat))
+    assert s.int_column(.Property(.Year)) == year
+    let two = RECORD.to_vec()
+    two.push_bytes(RECORD)
+    let t = Table.new(s)
+    scan(mut t, layout(s), two)
+    assert t.len() == 2
+    assert t.at[1] == RECORD.len().to_u32()
+    for row in 0..2 {
+        assert t.nodes[row] == 7711467065
+        assert t.int(row, year) == 2026
+        assert t.int(row, coast) == NONE
+        assert t.int(row, surface) == asphalt
+        assert t.int(row, count) == 1
+        assert t.texts.text(t.int(row, way)) == "12854972|825934368"
+        assert t.texts.text(t.int(row, country)) == "AT"
+        assert t.int(row, county) == NONE
+        assert t.real(row, lat).to_i64() == 48
+    }
+}
+
+test "packed way ids are read like separate ones" {
+    // Field 20 as one block holding 5 and 300.
+    let packed: [u8; 6] = b"\xa2\x01\x03\x05\xac\x02"
+    let at: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let tag = varint(packed, mut at)
+    push_ways(packed, tag, mut at, mut out)
+    assert (out.to_str() ?? "") == "5|300"
+    assert at == 6
+}
+
+test "properties are in the order of the fields" {
+    for f in Field.values() {
+        assert field_named(f.name()) is .Some(_)
+    }
+    assert Field.Surface.name() == "Surface"
+    assert Field.Heading.name() == "Heading"
+    assert Field.County.name() == "County"
+    assert Field.HighwayTypeCount.name() == "HighwayTypeCount"
+    assert PROPERTIES.len() == Field.count()
+}

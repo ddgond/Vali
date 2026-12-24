@@ -1,0 +1,219 @@
+/// Finding out what's near a place.
+///
+/// Points only count as near if they're in the same geohash cell or one of the eight around it. So
+/// with a radius longer than a cell is wide, some points within it don't count.
+namespace vali.near
+
+/// Points in the order of their cells, and from west to east within a cell.
+pub struct Index {
+    cells: vali.geo.Cells
+    /// The part of a cell that each point is in: its row times `stride`, plus `Cells.part`.
+    parts: Vec<u64> = []
+    /// What each point is: a row of a table, say.
+    pub rows: Vec<u32> = []
+    pub nodes: Vec<i64> = []
+    pub lat: Vec<f64> = []
+    pub lng: Vec<f64> = []
+}
+
+pub fn Index.len(ix: Index) -> u64 { ix.rows.len() }
+
+priv fn Index.stride(ix: Index) -> u64 { ix.cells.cols * vali.geo.PARTS }
+
+/// Sorts the given rows of the lists by cell. A point's node is only there so that a location isn't
+/// its own neighbour, and may be left out.
+pub fn build(precision: vali.geo.Precision, rows: [u32], nodes: [i64], lat: [f64], lng: [f64]) -> Index {
+    let ix = Index { cells: vali.geo.Cells.of(precision) }
+    let stride = ix.stride()
+    // A part's number has at most 38 bits, which leaves 26 for the position in `rows`.
+    assert rows.len() < 1u64 << 26
+    let order: Vec<u64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i].to_u64()
+        order.push(((ix.cells.row(lat[row]) * stride + ix.cells.part(lng[row])) << 26) | i)
+    }
+    std.slice.sort_u64(mut order)
+    ix.parts.reserve(rows.len())
+    ix.rows.reserve(rows.len())
+    ix.nodes.reserve(rows.len())
+    ix.lat.reserve(rows.len())
+    ix.lng.reserve(rows.len())
+    for key in order {
+        let row = rows[key & ((1u64 << 26) - 1)]
+        ix.parts.push(key >> 26)
+        ix.rows.push(row)
+        ix.nodes.push(if nodes.len() == 0 { NO_NODE } else { nodes[row.to_u64()] })
+        ix.lat.push(lat[row.to_u64()])
+        ix.lng.push(lng[row.to_u64()])
+    }
+    ix
+}
+
+const NO_NODE: i64 = std.i64.MIN
+
+/// The points that `good` marks.
+pub fn Index.only(ix: Index, good: [bool]) -> Index {
+    let out = Index { cells: ix.cells }
+    for i in 0..ix.rows.len() {
+        if !good[i] { continue }
+        out.parts.push(ix.parts[i])
+        out.rows.push(ix.rows[i])
+        out.nodes.push(ix.nodes[i])
+        out.lat.push(ix.lat[i])
+        out.lng.push(ix.lng[i])
+    }
+    out
+}
+
+/// Goes through places in order, keeping track of the points that can be near.
+priv struct Sweep {
+    stride: u64
+    row_height: f64
+    /// The radius squared, in metres.
+    limit: f64
+    /// The radius in degrees of latitude.
+    degrees: f64
+    /// The place.
+    node: i64 = 0
+    lat: f64 = 0.0
+    lng: f64 = 0.0
+    /// Its row of cells.
+    row: u64 = std.u64.MAX
+    /// The rows it looks at: its own, the one above and the one below, as far as they exist.
+    strips: Vec<u64> = []
+    /// The points in each of them that can be near.
+    from: Vec<u64> = []
+    to: Vec<u64> = []
+    /// How far east or west a near point can be, in degrees.
+    reach: f64 = 0.0
+    /// The most and the least that a difference in longitude can count for around here, squared.
+    most: f64 = 0.0
+    least: f64 = 0.0
+    /// By `most`, a point closer than `inside` is near. By `least`, one farther than `outside` isn't.
+    inside: f64
+    outside: f64
+}
+
+priv fn sweep(places: Index, radius: i32) -> Sweep {
+    let degrees = radius.to_f64() / vali.geo.METRES_PER_DEGREE
+    Sweep {
+        stride: places.stride()
+        row_height: 180.0 / places.cells.rows.to_f64()
+        limit: radius.to_f64() * radius.to_f64()
+        degrees
+        inside: degrees * degrees * (1.0 - 0.000000000001)
+        outside: degrees * degrees * (1.0 + 0.000000000001)
+    }
+}
+
+/// Moves on to the place at `i`. Places must be visited in order.
+priv fn Sweep.visit(mut s: Sweep, places: Index, points: Index, i: u64) {
+    s.node = places.nodes[i]
+    s.lat = places.lat[i]
+    s.lng = places.lng[i]
+    let row = places.parts[i] / s.stride
+    if row != s.row { s.enter_row(places, points, row) }
+    let col = places.cells.col(s.lng)
+    let west = places.cells.part(s.lng - s.reach)
+    let east = places.cells.part(s.lng + s.reach)
+    let first = (if col > 0 { col - 1 } else { 0 }) * vali.geo.PARTS
+    let last = (if col + 1 < places.cells.cols { col + 1 } else { col }) * vali.geo.PARTS + vali.geo.PARTS - 1
+    for k in 0..s.strips.len() {
+        let low = s.strips[k] * s.stride + (if west > first { west } else { first })
+        let high = s.strips[k] * s.stride + (if east < last { east } else { last })
+        // Places come from west to east, so both ends only ever move east.
+        while s.from[k] < points.parts.len() && points.parts[s.from[k]] < low { s.from[k] += 1 }
+        if s.to[k] < s.from[k] { s.to[k] = s.from[k] }
+        while s.to[k] < points.parts.len() && points.parts[s.to[k]] <= high { s.to[k] += 1 }
+    }
+}
+
+priv fn Sweep.enter_row(mut s: Sweep, places: Index, points: Index, row: u64) {
+    s.row = row
+    // Halfway between two points in neighbouring rows is at most half a row outside this one.
+    let south = -90.0 + (row.to_f64() - 0.51) * s.row_height
+    let north = -90.0 + (row.to_f64() + 1.51) * s.row_height
+    let nearest = if south <= 0.0 && north >= 0.0 { 0.0 } else { south.abs().min(north.abs()) }
+    let widest = (nearest * vali.geo.DEG_TO_RAD).cos()
+    let narrowest = (south.abs().max(north.abs()).min(90.0) * vali.geo.DEG_TO_RAD).cos()
+    s.most = widest * widest * (1.0 + 0.000000000001)
+    s.least = narrowest * narrowest * (1.0 - 0.000000000001)
+    s.reach = if narrowest > 0.000001 { s.degrees / narrowest * 1.000000001 } else { 360.0 }
+    s.strips.clear()
+    s.strips.push(row)
+    if row > 0 { s.strips.push(row - 1) }
+    if row + 1 < places.cells.rows { s.strips.push(row + 1) }
+    s.from.clear()
+    s.to.clear()
+    for strip in s.strips {
+        let start = std.slice.partition_point(points.parts) { part => part < strip * s.stride }
+        s.from.push(start)
+        s.to.push(start)
+    }
+}
+
+/// How many of these points are near the place, not counting its own node.
+@overflow(wrap)
+priv fn Sweep.count(s: Sweep, nodes: [i64], lat: [f64], lng: [f64]) -> u64 {
+    let n = nodes.len()
+    assert lat.len() == n && lng.len() == n
+    let surely: u64 = 0
+    let maybe: u64 = 0
+    for i in 0..n {
+        let dy = lat[i] - s.lat
+        let dx = lng[i] - s.lng
+        let other = nodes[i] != s.node
+        if other && dx * dx * s.most + dy * dy < s.inside { surely += 1 }
+        if other && dx * dx * s.least + dy * dy < s.outside { maybe += 1 }
+    }
+    if surely == maybe { return surely }
+    let exact: u64 = 0
+    for i in 0..n {
+        if s.is_near(nodes[i], lat[i], lng[i]) { exact += 1 }
+    }
+    exact
+}
+
+priv fn Sweep.is_near(s: Sweep, node: i64, lat: f64, lng: f64) -> bool {
+    node != s.node && vali.geo.closer_than(s.lat, s.lng, lat, lng, s.limit)
+}
+
+/// Counts, for every place, the points within `radius` metres of it that aren't the place itself.
+/// It stops counting at `enough`, so a larger count can come out as anything from that up.
+pub fn count_near(places: Index, points: Index, radius: i32, enough: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let counts: Vec<u32> = Vec.filled(places.len(), 0)
+    std.tasks.par_for_chunks_mut(mut counts, 4096) { chunk, mut out =>
+        let s = sweep(places, radius)
+        for i in 0..out.len() {
+            s.visit(places, points, chunk * 4096 + i)
+            let found: u64 = 0
+            for k in 0..s.strips.len() {
+                let start = s.from[k]
+                let end = s.to[k]
+                while start < end && found < enough {
+                    let stop = if end - start > 64 { start + 64 } else { end }
+                    found += s.count(points.nodes[start..stop], points.lat[start..stop], points.lng[start..stop])
+                    start = stop
+                }
+            }
+            out[i] = found.to_u32()
+        }
+    }
+    counts
+}
+
+/// Counts like `count_near` for the places from `first` on, as many as `out` has room for, but only the
+/// points that `wanted` accepts. It gets the positions of the place and the point.
+pub fn count_some(places: Index, first: u64, points: Index, radius: i32, enough: u64, mut out: [u32], wanted: |u64, u64| -> bool) {
+    let s = sweep(places, radius)
+    for i in 0..out.len() {
+        s.visit(places, points, first + i)
+        let found: u64 = 0
+        for k in 0..s.strips.len() {
+            for j in s.from[k]..s.to[k] {
+                if found < enough && s.is_near(points.nodes[j], points.lat[j], points.lng[j]) && wanted(first + i, j) { found += 1 }
+            }
+        }
+        out[i] = found.to_u32()
+    }
+}

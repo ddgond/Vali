@@ -1,0 +1,93 @@
+namespace vali.area
+
+priv fn covers(json: str, lng: f64, lat: f64) -> bool fails { Invalid } { read(json)?.covers(lng, lat) }
+
+const SQUARE_WITH_HOLE: str = """
+    {"type": "Feature", "properties": {"type": "x", "coordinates": 1}, "geometry": {"coordinates": [
+      [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
+      [[4, 4], [6, 4], [6, 6], [4, 6], [4, 4]]
+    ], "type": "Polygon"}}
+    """
+
+test "a polygon has an inside, edges and holes" {
+    assert covers(SQUARE_WITH_HOLE, 1.0, 1.0)?
+    assert covers(SQUARE_WITH_HOLE, 9.99, 5.0)?
+    assert !covers(SQUARE_WITH_HOLE, 5.0, 5.0)?
+    assert !covers(SQUARE_WITH_HOLE, 11.0, 5.0)?
+    assert !covers(SQUARE_WITH_HOLE, 5.0, -0.001)?
+    assert covers(SQUARE_WITH_HOLE, 0.0, 0.0)?
+    assert covers(SQUARE_WITH_HOLE, 10.0, 10.0)?
+    assert covers(SQUARE_WITH_HOLE, 10.0, 3.0)?
+    assert covers(SQUARE_WITH_HOLE, 3.0, 0.0)?
+    assert covers(SQUARE_WITH_HOLE, 4.0, 5.0)?
+}
+
+test "overlapping shapes don't cancel out" {
+    let two = """
+        {"type": "FeatureCollection", "features": [
+          {"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]]]}},
+          {"type": "Feature", "geometry": null},
+          {"type": "Feature", "geometry": {"type": "MultiPolygon", "coordinates": [
+            [[[2, 2], [6, 2], [6, 6], [2, 6], [2, 2]]], [[[20, 20], [21, 20], [21, 21], [20, 20]]]
+          ]}}
+        ]}
+        """
+    assert covers(two, 3.0, 3.0)?
+    assert covers(two, 1.0, 1.0)?
+    assert covers(two, 5.0, 5.0)?
+    assert covers(two, 20.9, 20.5)?
+    assert !covers(two, 5.0, 1.0)?
+    assert !covers(two, 10.0, 10.0)?
+}
+
+test "lines and points only cover themselves" {
+    let lines = r#"{"type": "MultiLineString", "coordinates": [[[0, 0], [10, 10]], [[0, 5], [2, 5]]]}"#
+    assert covers(lines, 3.0, 3.0)?
+    assert covers(lines, 1.0, 5.0)?
+    assert !covers(lines, 3.0, 3.1)?
+    assert !covers(lines, 4.0, 5.0)?
+    assert covers(r#"{"type": "Point", "coordinates": [1.5, 2.5]}"#, 1.5, 2.5)?
+    assert !covers(r#"{"type": "Point", "coordinates": [1.5, 2.5]}"#, 1.5, 2.4)?
+    assert covers(r#"{"type": "MultiPoint", "coordinates": [[1.5, 2.5], [3, 4]]}"#, 3.0, 4.0)?
+}
+
+test "GeoJSON that makes no sense is refused" {
+    for bad in ["", "[]", "{}", r#"{"type": "Circle", "coordinates": []}"#, r#"{"type": "Polygon", "coordinates": []}"#, r#"{"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1]]]}"#, r#"{"type": "Polygon", "coordinates": [[[0], [1, 0], [0]]]}"#] {
+        assert (try read(bad)).is_err()
+    }
+}
+
+test "the grid agrees with looking at every edge" {
+    // A star with many points, and a long thin sliver over it.
+    let points: Vec<str> = []
+    for i in 0..401 {
+        let angle = (i % 400).to_f64() * 0.015707963267948967
+        let r = if i % 2 == 0 { 10.0 } else { 3.0 }
+        let (x, y) = (r * angle.cos(), r * angle.sin())
+        points.push("[$x,$y]")
+    }
+    let star = std.text.join(points, ",")
+    let area = read("{\"type\": \"MultiPolygon\", \"coordinates\": [[[$star]], [[[-12,-0.01],[12,0],[-12,0.01],[-12,-0.01]]]]}")?
+    let rng = std.rand.seeded(1)
+    let inside: u64 = 0
+    for _ in 0..5000 {
+        let x = rng.unit() * 26.0 - 13.0
+        let y = rng.unit() * 22.0 - 11.0
+        let expected = x >= area.min_x && x <= area.max_x && y >= area.min_y && y <= area.max_y && near_edges(area, x, y)
+        assert area.covers(x, y) == expected
+        if expected { inside += 1 }
+    }
+    assert inside > 500
+}
+
+test "orientation is exact" {
+    assert orientation(0.0, 0.0, 1.0, 1.0, 0.0, 1.0) > 0
+    assert orientation(0.0, 0.0, 1.0, 1.0, 1.0, 0.0) < 0
+    assert orientation(0.0, 0.0, 3.0, 3.0, 1.0, 1.0) == 0
+    assert orientation(0.1, 0.1, 0.3, 0.3, 0.2, 0.2) == 0
+    // One step of rounding off the line.
+    let twelve: f64 = 12.0
+    let above = std.f64.from_bits(twelve.to_bits() + 1)
+    assert orientation(0.5, 0.5, 24.0, 24.0, 12.0, above) > 0
+    assert orientation(0.5, 0.5, 24.0, 24.0, above, 12.0) < 0
+}

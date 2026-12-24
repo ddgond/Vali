@@ -1,0 +1,65 @@
+/// Making a map definition to start from.
+namespace vali.starter
+
+/// Why there's no file.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+/// Asks for the countries and a file name, and writes a definition with the usual settings. The
+/// result is where it is.
+pub fn create() -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let input = vali.ask.Input {}
+    let (countries, name) = try {
+        let countries = input.ask("Which countries do you want? Give two-letter country codes or continents (europe, africa, asia, oceania, southamerica, northamerica), with commas between", "")?
+        let first = std.text.split(countries, ",")[0].trim();
+        (countries, input.ask("What should the file be called?", "$first.json")?)
+    } catch { vali.ask.Silence {} => fail Failed { message: "There's no file without an answer." } }
+    let path = if name.ends_with(".json") { name } else { "$name.json" }
+    let exists: Option<bool> = try std.sys.Fs.exists(path)
+    if exists ?? false { fail Failed { message: "$path already exists. Remove it or choose a different name." } }
+    try { std.sys.Fs.write_atomic(path, definition(countries))? } catch { std.sys.IoError { .. } => fail Failed { message: "$path can't be written." } }
+    path
+}
+
+/// What stands for several countries, and is written as it is. Country codes are in capitals.
+const GROUPS: [str; 9] = ["*", "europe", "asia", "africa", "southamerica", "northamerica", "oceania", "lefthandtraffic", "righthandtraffic"]
+
+priv fn definition(countries: str) -> str {
+    let codes = std.bytes.Bytes.new()
+    for name in std.text.split(countries, ",") {
+        if name.trim() == "" { continue }
+        if codes.len() > 0 { codes.push_str(",\n") }
+        let code = std.text.upper(name.trim())
+        for group in GROUPS {
+            if group == name.trim() { code = group.clone() }
+        }
+        codes.push_str("    ")
+        vali.text.push_json_str(mut codes, code)
+    }
+    DEFINITION.replace("CODES", codes.to_str() ?? "")
+}
+
+const DEFINITION: str = r#"{
+  "$schema": "https://raw.githubusercontent.com/slashP/Vali/main/src/Vali/Schemas/vali.schema.json",
+  "countryCodes": [
+CODES
+  ],
+  "distributionStrategy": {
+    "key": "FixedCountByMaxMinDistance",
+    "minMinDistance": 200,
+    "locationCountGoal": 10000,
+    "countryDistributionFromMap": null
+  },
+  "output": {
+    "locationTags": [],
+    "panoIdCountryCodes": [],
+    "globalHeadingExpression": null,
+    "countryHeadingExpressions": {},
+    "globalZoom": null,
+    "globalPitch": null
+  },
+  "globalLocationFilter": ""
+}
+"#

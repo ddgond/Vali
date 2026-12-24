@@ -1,0 +1,456 @@
+/// Choosing the locations of a region: a subdivision, or a country as a whole.
+namespace vali.regions
+
+/// Why a region can't be done.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+/// What all regions share.
+pub struct World {
+    pub map: vali.definition.Definition
+    pub files: vali.files.Files
+    pub subdivisions: Map<str, Vec<vali.data.Subdivision>>
+    /// Whether to try locations in the order of their nodes instead of a random one, so that the same
+    /// definition always gives the same map.
+    pub deterministic: bool = false
+    pub seed: u64 = 0
+}
+
+pub struct Region {
+    pub country: str
+    /// The subdivision, or "" for the country as a whole.
+    pub subdivision: str = ""
+    /// The data files, one for each subdivision.
+    pub files: Vec<str> = []
+    /// The country's subdivisions that the map is about.
+    pub subdivisions: Vec<str> = []
+    /// How many locations the country should get.
+    pub goal: i32 = 0
+}
+
+/// Where a location's record is: which of the region's files, and where in it.
+@derive(Copy)
+pub struct Pick {
+    pub file: u32
+    pub at: u32
+}
+
+/// Locations chosen together.
+pub struct Group {
+    pub picks: Vec<Pick> = []
+    /// Tags from preferences: each goes on the picks from this position up to the next one's.
+    pub tags: Vec<(u64, str)> = []
+    /// How many there should be, or -1 if there's no goal.
+    pub goal: i32 = 0
+    /// How far apart they are, in metres.
+    pub distance: i32 = 0
+}
+
+/// Chooses a region's locations.
+pub fn choose(w: World, r: Region, mut rng: std.rand.Rng) -> Vec<Group> needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    match w.map.strategy.key {
+        "MaxCountByFixedMinDistance" => as_many_as_fit(w, r, mut rng)?
+        "EvenlyByDistanceWithinCountry" => [evenly(w, r, mut rng)?]
+        _ => [if r.subdivision == "" { whole_country(w, r, mut rng)? } else { one_subdivision(w, r, mut rng)? }]
+    }
+}
+
+/// The rules of a region, compiled for the columns that they need.
+priv struct Plan {
+    schema: vali.table.Schema
+    rules: vali.rules.Rules
+    preferences: Vec<(vali.definition.Preference, vali.rules.Rules)> = []
+    default_weight: i32 = 1
+    /// The first of these that a location matches gives its weight.
+    weights: Vec<(vali.expr.Program, i32)> = []
+}
+
+/// `weighed_as` is the subdivision whose settings say what locations weigh.
+priv fn plan(w: World, country: str, subdivision: str, weighed_as: str) -> Plan fails { Failed } {
+    try { compile(w, country, subdivision, weighed_as)? } catch { vali.expr.Invalid { message } => fail Failed { message } }
+}
+
+priv fn compile(w: World, country: str, subdivision: str, weighed_as: str) -> Plan fails { vali.expr.Invalid } {
+    let schema = vali.table.Schema { keys: w.files.keys.clone() }
+    let rules = vali.rules.compile(w.map, vali.rules.Source {
+        expression: location_filter(w.map, country, subdivision)
+        proximity: w.map.proximity.pick(country, subdivision).to_owned()
+        geometry: w.map.geometry.pick(country, subdivision).to_owned()
+        neighbors: w.map.neighbors.clone()
+    }, [], mut schema)?
+    // Preferences choose from the locations that have passed those.
+    let preferences: Vec<(vali.definition.Preference, vali.rules.Rules)> = []
+    for p in w.map.preferences.pick(country, subdivision).view_of() {
+        let source = vali.rules.Source { expression: p.expression.clone(), proximity: p.proximity.clone(), geometry: p.geometry.clone(), neighbors: p.neighbors.clone() }
+        preferences.push((p.clone(), vali.rules.compile(w.map, source, rules.expressions, mut schema)?))
+    }
+    let probability = w.map.probability.pick(country, weighed_as)
+    let weights: Vec<(vali.expr.Program, i32)> = []
+    for o in probability.overrides { weights.push((vali.expr.filter(o.expression, mut schema, false)?, o.weight)) }
+    Plan { schema, rules, preferences, default_weight: probability.default_weight, weights }
+}
+
+/// The map's filter, the country's and the subdivision's, which must all hold.
+priv fn location_filter(d: vali.definition.Definition, country: str, subdivision: str) -> str {
+    let parts: Vec<str> = [d.filters.map.clone()]
+    if d.filters.countries.get_view(country) is .Some(filter) { parts.push(filter.to_owned()) }
+    if d.filters.subdivisions.get_view(country) is .Some(filters) {
+        if filters.get_view(subdivision) is .Some(filter) { parts.push(filter.to_owned()) }
+    }
+    std.text.join(["($part)" for part in parts if part.trim() != ""], " and ")
+}
+
+priv fn unreadable(path: str) -> Failed { Failed { message: "$path can't be read." } }
+
+/// Locations of a region, and which of them the map can use.
+priv struct Supply {
+    table: vali.table.Table
+    /// Every location by where it is, if any rule is about what's around one.
+    all: vali.near.Index
+    /// The usable ones. If the map is deterministic they're in the order of their nodes.
+    rows: Vec<u32>
+}
+
+priv fn supply(w: World, p: Plan, country: str, files: Vec<str>) -> Supply needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let table = vali.table.Table.new(p.schema)
+    vali.table.fetch(files[0])
+    for i in 0..files.len() {
+        if i + 1 < files.len() { vali.table.fetch(files[i + 1]) }
+        try { table.read(p.schema, files[i])?; () } catch { _ => fail unreadable(files[i]) }
+    }
+    w.files.fill(mut table, p.schema, country)
+    let looks_around = p.rules.look_around()
+    for (_, rules) in p.preferences { looks_around = looks_around || rules.look_around() }
+    let all = if looks_around { p.rules.index(table) } else { vali.near.build(.Six, [], [], [], []) }
+    let rows: Vec<u32> = Vec.from_fn(table.len()) { i => i.to_u32() }
+    p.rules.apply(w.files, table, all, mut rows)
+    if w.deterministic { sort_by_node(table, mut rows) }
+    Supply { table, all, rows }
+}
+
+/// Puts rows in the order of their nodes, without the ones that repeat a node.
+priv fn sort_by_node(t: vali.table.Table, mut rows: Vec<u32>) {
+    // Node ids have about 34 bits, which leaves room for the row.
+    let keys: Vec<u64> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let node = t.nodes[row.to_u64()]
+        assert node >= 0 && node < 1i64 << 38 && row < 1u32 << 26
+        keys.push(node.to_u64() << 26 | row.to_u64())
+    }
+    std.slice.sort_u64(mut keys)
+    rows.clear()
+    let last = std.u64.MAX
+    for key in keys {
+        if key >> 26 != last { rows.push((key & ((1u64 << 26) - 1)).to_u32()) }
+        last = key >> 26
+    }
+}
+
+/// The rows in the order in which they get their chance.
+priv fn in_order(w: World, p: Plan, t: vali.table.Table, rows: Vec<u32>, mut rng: std.rand.Rng) -> Vec<u32> {
+    if w.deterministic { return rows.clone() }
+    let weights: Vec<i32> = if p.weights.is_empty() { [] } else { [weight(p, t, row.to_u64()) for row in rows] };
+    [rows[i.to_u64()] for i in vali.distribute.random_order(rows.len(), weights, mut rng)]
+}
+
+priv fn weight(p: Plan, t: vali.table.Table, row: u64) -> i32 {
+    for (program, weight) in p.weights {
+        if program.accepts(t, row, row) { return weight }
+    }
+    p.default_weight
+}
+
+priv fn points(t: vali.table.Table, rows: [u32]) -> vali.distribute.Points {
+    vali.distribute.Points { lat: [t.lat[row.to_u64()] for row in rows], lng: [t.lng[row.to_u64()] for row in rows] }
+}
+
+/// Where the records of these rows are. The table has the region's files from number `first` on.
+priv fn picks(t: vali.table.Table, rows: [u32], first: u64) -> Vec<Pick> {
+    let out: Vec<Pick> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let file = std.slice.partition_point(t.files) { f => f.1 <= row.to_u64() } - 1
+        out.push(Pick { file: (first + file).to_u32(), at: t.at[row.to_u64()] })
+    }
+    out
+}
+
+/// How many of the country's locations a subdivision should get.
+priv fn share(w: World, r: Region, subdivision: str, total: i32) -> i32 {
+    let (part, whole): (i64, i64) = (0, 0)
+    if w.map.subdivision_distribution.get_view(r.country) is .Some(weights) {
+        for weight in weights.values_view() { whole += weight.to_i64() }
+        part = (weights.get(subdivision) ?? 0).to_i64()
+    } else if w.subdivisions.get_view(r.country) is .Some(all) {
+        for s in all.view_of() {
+            if r.subdivisions.contains(s.code) { whole += s.weight.to_i64() }
+            if s.code == subdivision { part = s.weight.to_i64() }
+        }
+    }
+    let share: Option<i32> = try vali.decimal.share(part, whole, total.to_i64())
+    share ?? 0
+}
+
+/// The subdivision that a data file is about, or "" if it's empty.
+priv fn subdivision_of(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let code = if map.view_of().len() == 0 { "" } else { vali.table.read_location(map.view_of(), 0).subdivision }
+        map.close()?
+        code
+    } catch { _ => fail unreadable(path) }
+}
+
+/// Locations and the distance between them.
+priv struct Spread {
+    rows: Vec<u32> = []
+    tags: Vec<(u64, str)> = []
+    distance: i32 = 0
+}
+
+/// Spreads `goal` locations as far apart as possible, but at least `least` metres. Preferences get
+/// their shares one after another.
+priv fn spread(w: World, p: Plan, country: str, s: Supply, rows: Vec<u32>, goal: i32, least: i32, mut rng: std.rand.Rng) -> Spread needs { std.tasks.Tasks } {
+    let taken = vali.distribute.Points {}
+    for path in w.map.used_locations {
+        if w.files.places.get_view(path) is .Some(used) {
+            for i in 0..used.len() {
+                if used.has_tag(i, country) { taken.push(used.lat[i], used.lng[i]) }
+            }
+        }
+    }
+    if p.preferences.is_empty() {
+        let order = in_order(w, p, s.table, rows, mut rng)
+        let (picked, distance) = vali.distribute.spread(points(s.table, order), taken, goal, least)
+        return Spread { rows: [order[i.to_u64()] for i in picked], distance }
+    }
+    let out = Spread { distance: least }
+    for (preference, rules) in p.preferences {
+        let wanted = rows.clone()
+        rules.apply(w.files, s.table, s.all, mut wanted)
+        if w.deterministic { sort_by_node(s.table, mut wanted) }
+        let part = goal - out.rows.len().to_i32()
+        if !preference.fill {
+            if preference.percentage is .Some(percent) {
+                let share: Option<i32> = try vali.decimal.ratio(goal.to_i64(), percent.to_i64(), 100)
+                part = share ?? 0
+            }
+        }
+        let order = in_order(w, p, s.table, wanted, mut rng)
+        let (picked, distance) = vali.distribute.spread(points(s.table, order), taken, part, preference.min_min_distance ?? least)
+        out.tags.push((out.rows.len(), preference.tag.clone()))
+        for i in picked {
+            let row = order[i.to_u64()]
+            out.rows.push(row)
+            taken.push(s.table.lat[row.to_u64()], s.table.lng[row.to_u64()])
+        }
+        out.distance = distance
+    }
+    out
+}
+
+/// Spreads locations over parts of about 156 x 156 km. Each part's share grows with the number of
+/// its locations, but slower, so that parts with little coverage get more than they otherwise would.
+priv fn spread_by_density(w: World, p: Plan, country: str, s: Supply, rows: Vec<u32>, goal: i32, mut rng: std.rand.Rng) -> Spread needs { std.tasks.Tasks } {
+    let cells = vali.geo.Cells.of(.Three)
+    let numbers: Vec<u64> = [cells.cell(s.table.lat[row.to_u64()], s.table.lng[row.to_u64()]) for row in rows]
+    let clusters = vali.distribute.groups(numbers)
+    let weights: Vec<f64> = []
+    let total = 0.0
+    for cluster in clusters {
+        let size = cluster.len().to_f64()
+        let weight = 1.0 / size.pow(w.map.strategy.density_tuning) * size
+        weights.push(weight)
+        total += weight
+    }
+    let out = Spread { distance: std.i32.MAX }
+    for i in 0..clusters.len() {
+        let own: Vec<u32> = [rows[k.to_u64()] for k in clusters[i]]
+        let share = (goal.to_f64() * (weights[i] / total)).round_ties_even().to_i32()
+        let part = spread(w, p, country, s, own, share, w.map.strategy.min_min_distance, mut rng)
+        for (from, tag) in part.tags { out.tags.push((out.rows.len() + from, tag.clone())) }
+        if part.tags.is_empty() { out.tags.push((out.rows.len(), "")) }
+        out.rows.append_copy(part.rows)
+        if part.distance < out.distance { out.distance = part.distance }
+    }
+    out
+}
+
+priv fn spread_as_asked(w: World, p: Plan, r: Region, s: Supply, rows: Vec<u32>, goal: i32, mut rng: std.rand.Rng) -> Group needs { std.tasks.Tasks } {
+    if rows.is_empty() { return Group { goal } }
+    let found = if w.map.strategy.key == "FixedCountByCoverageDensity" {
+        spread_by_density(w, p, r.country, s, rows, goal, mut rng)
+    } else {
+        spread(w, p, r.country, s, rows, goal, w.map.strategy.min_min_distance, mut rng)
+    }
+    Group { picks: picks(s.table, found.rows, 0), tags: found.tags, goal, distance: found.distance }
+}
+
+priv fn one_subdivision(w: World, r: Region, mut rng: std.rand.Rng) -> Group needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let subdivision = subdivision_of(r.files[0])?
+    if !r.subdivisions.contains(subdivision) { return Group {} }
+    let goal = share(w, r, subdivision, r.goal)
+    if goal == 0 { return Group {} }
+    let p = plan(w, r.country, subdivision, subdivision)?
+    let s = supply(w, p, r.country, r.files)?
+    spread_as_asked(w, p, r, s, s.rows, goal, mut rng)
+}
+
+/// Treats a country as if it were one subdivision.
+priv fn whole_country(w: World, r: Region, mut rng: std.rand.Rng) -> Group needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    if r.goal == 0 { return Group {} }
+    let p = plan(w, r.country, "", "")?
+    let s = supply(w, p, r.country, r.files)?
+    if s.table.len() == 0 { return Group {} }
+    let rows = thin(w, p, s, r.files.len(), mut rng)
+    spread_as_asked(w, p, r, s, rows, r.goal, mut rng)
+}
+
+/// Leaves out locations that are close to another in the same square kilometre. A whole country has
+/// more of them than spreading needs.
+priv fn thin(w: World, p: Plan, s: Supply, files: u64, mut rng: std.rand.Rng) -> Vec<u32> {
+    let limit: Option<i32> = try vali.decimal.ratio(120000, 1, files.to_i64())
+    let order = in_order(w, p, s.table, s.rows, mut rng)
+    let all = points(s.table, order)
+    let cells = vali.geo.Cells.of(.Six)
+    let numbers: Vec<u64> = [cells.cell(all.lat[i], all.lng[i]) for i in 0..all.len()]
+    let kept: Vec<u32> = []
+    for group in vali.distribute.groups(numbers) {
+        for i in vali.distribute.place(all.select(group), vali.distribute.Points {}, (limit ?? 0).to_u64(), w.map.strategy.min_min_distance / 2) {
+            kept.push(order[group[i.to_u64()].to_u64()])
+        }
+    }
+    if w.deterministic { sort_by_node(s.table, mut kept) }
+    kept
+}
+
+/// The usable locations of one file, where a whole country is wanted but each subdivision has its
+/// own rules.
+priv struct Stock {
+    subdivision: str
+    plan: Plan
+    supply: Supply
+}
+
+/// Reads the files of a region at the same time. With `weigh_alike`, only the country's settings say
+/// what locations weigh. The numbers say which file each stock is from.
+/// Files that aren't about any of the region's subdivisions give none.
+priv fn stocks(w: World, r: Region, weigh_alike: bool) -> Vec<(u64, Stock)> needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let numbers: Vec<u64> = Vec.from_fn(r.files.len()) { i => i }
+    let results = std.tasks.par_map_dynamic(numbers, 1) { i =>
+        let result: Result<Option<Stock>, Failed> = try read_stock(w, r, i, weigh_alike)
+        result
+    }
+    let out: Vec<(u64, Stock)> = []
+    let number: u64 = 0
+    for result in move results {
+        match move result {
+            .Ok(.Some(stock)) => out.push((number, stock))
+            .Ok(.None) => ()
+            .Err(e) => fail e
+        }
+        number += 1
+    }
+    out
+}
+
+priv fn read_stock(w: World, r: Region, i: u64, weigh_alike: bool) -> Option<Stock> needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let subdivision = subdivision_of(r.files[i])?
+    if !r.subdivisions.contains(subdivision) { return .None }
+    let plan = plan(w, r.country, subdivision, if weigh_alike { "" } else { subdivision })?
+    let supply = supply(w, plan, r.country, [r.files[i].clone()])?
+    .Some(Stock { subdivision, plan, supply })
+}
+
+/// Finds out how many locations fit at a fixed distance if every subdivision gets its share, and
+/// chooses that many in each.
+priv fn as_many_as_fit(w: World, r: Region, mut rng: std.rand.Rng) -> Vec<Group> needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let all = stocks(w, r, false)?
+    let distance = w.map.strategy.fixed_min_distance
+    let orders: Vec<Vec<u32>> = []
+    for (_, s) in all { orders.push(in_order(w, s.plan, s.supply.table, s.supply.rows, mut rng)) }
+    // Totals that were tried, and whether all got their share.
+    let tried: Vec<(i32, bool)> = []
+    let counts: Vec<i32> = Vec.filled(all.len(), 0)
+    let total: i32 = 110000
+    while tried.len() < 10 {
+        let goals = [share(w, r, s.subdivision, total) for (_, s) in all]
+        for i in 0..all.len() {
+            let count: i32 = 0
+            if orders[i].len() >= goals[i].to_u64() {
+                let candidates = points(all[i].1.supply.table, orders[i])
+                count = vali.distribute.place(candidates, vali.distribute.Points {}, goals[i].to_u64(), distance).len().to_i32()
+            }
+            if count < goals[i] {
+                tried.push((total, false))
+                break
+            }
+            counts[i] = count
+        }
+        // The counts can be from a round with a larger total.
+        let enough = true
+        for i in 0..all.len() { enough = enough && counts[i] >= goals[i] }
+        if enough { tried.push((total, true)) }
+        if tried.len() == 1 && enough { break }
+        total = next_total(tried)
+    }
+    let best = largest_success(tried) ?? 0
+    if best == 0 { best = smallest(tried) }
+    // With weights of its own, a map gets the shares of the total that would have been tried next.
+    if w.map.subdivision_distribution.contains(r.country) { best = total }
+    let out: Vec<Group> = []
+    for (file, s) in all {
+        let goal = share(w, r, s.subdivision, best)
+        // The goal is also the least distance here, as in the .NET version.
+        let found = spread(w, s.plan, r.country, s.supply, s.supply.rows, goal, goal, mut rng)
+        out.push(Group { picks: picks(s.supply.table, found.rows, file), tags: found.tags, goal, distance })
+    }
+    out
+}
+
+/// Halfway between the largest total that worked and the smallest above it that didn't. If none
+/// worked, half the smallest.
+priv fn next_total(tried: Vec<(i32, bool)>) -> i32 {
+    let .Some(best) = largest_success(tried) else { return smallest(tried) / 2 }
+    let failed = std.i32.MAX
+    for (total, worked) in tried {
+        if !worked && total > best && total < failed { failed = total }
+    }
+    best + (failed - best) / 2
+}
+
+priv fn largest_success(tried: Vec<(i32, bool)>) -> Option<i32> {
+    let best: Option<i32> = .None
+    for (total, worked) in tried {
+        if worked && total > (best ?? -1) { best = .Some(total) }
+    }
+    best
+}
+
+priv fn smallest(tried: Vec<(i32, bool)>) -> i32 {
+    let least = tried[0].0
+    for (total, _) in tried {
+        if total < least { least = total }
+    }
+    least
+}
+
+/// Chooses as many locations as fit at a fixed distance in the whole country.
+priv fn evenly(w: World, r: Region, mut rng: std.rand.Rng) -> Group needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let distance = w.map.strategy.fixed_min_distance
+    let candidates = vali.distribute.Points {}
+    let from: Vec<Pick> = []
+    let weights: Vec<i32> = []
+    for (file, s) in stocks(w, r, true)? {
+        let t = s.supply.table
+        for row in s.supply.rows { candidates.push(t.lat[row.to_u64()], t.lng[row.to_u64()]) }
+        from.append_move(picks(t, s.supply.rows, file))
+        if !s.plan.weights.is_empty() {
+            for row in s.supply.rows { weights.push(weight(s.plan, t, row.to_u64())) }
+        }
+    }
+    let order: Vec<u32> = if w.deterministic { Vec.from_fn(from.len()) { i => i.to_u32() } } else { vali.distribute.random_order(from.len(), weights, mut rng) }
+    let picked = vali.distribute.place_evenly(candidates.select(order), distance)
+    Group { picks: [from[order[i.to_u64()].to_u64()] for i in picked], goal: -1, distance }
+}

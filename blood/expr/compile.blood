@@ -1,0 +1,538 @@
+namespace vali.expr
+
+/// What a part of an expression gives.
+@derive(Copy, Eq)
+priv enum Type {
+    Bool
+    /// A 32-bit whole number, which wraps around as in C#.
+    Int
+    /// A 64-bit one, from numbers too large for 32 bits.
+    Long
+    Real
+    Text
+    Roads
+    Null
+}
+
+/// A compiled part: the step that gives its value, and the value itself if it's written out.
+@derive(Copy)
+priv struct Part {
+    op: u32
+    type: Type
+    value: Value = .Computed
+}
+
+@derive(Copy)
+priv enum Value {
+    Computed
+    /// A column of the location, or of the current one.
+    Column { column: u32, current: bool }
+    Int(i64)
+    Real(f64)
+    /// The id of a text.
+    Text(i32)
+    Bool(bool)
+    /// External data, whose type depends on what it's compared with: the index of its key.
+    External(u64)
+}
+
+priv struct Compiler {
+    parser: Parser
+    ops: Vec<Op> = []
+}
+
+/// Compiles a filter, adding the columns it needs to `schema`. `*` accepts everything.
+/// `allow_current` is for neighbour filters, which can compare a location with the current one.
+pub fn filter(source: str, mut schema: vali.table.Schema, allow_current: bool) -> Program fails { Invalid } {
+    if source == "*" { return Program { ops: [], terms: [], root: 0 } }
+    let (c, root) = compile(source, mut schema, allow_current)?
+    if root.type != .Bool { fail problem(source, 0, std.u64.MAX, "A filter must be a condition, such as Year gte 2020.") }
+    let top = condition(mut c, root)
+    let terms: Vec<u32> = []
+    joined(c.ops, top, true, mut terms)
+    Program { ops: c.ops, terms, root: top }
+}
+
+/// Compiles an expression that gives a whole number. `*` gives 0.
+pub fn number(source: str, mut schema: vali.table.Schema) -> Program fails { Invalid } {
+    if source == "*" { return Program { ops: [.Int { value: 0 }], terms: [], root: 0 } }
+    let (c, root) = compile(source, mut schema, false)?
+    if root.type != .Int { fail problem(source, 0, std.u64.MAX, "This must give a whole number, such as DrivingDirectionAngle + 90.") }
+    Program { ops: c.ops, terms: [], root: root.op }
+}
+
+priv fn compile(source: str, mut schema: vali.table.Schema, allow_current: bool) -> (Compiler, Part) fails { Invalid } {
+    let c = Compiler { parser: Parser { source: source.clone(), tokens: tokenize(source)? } }
+    let root = parse(mut c.parser)?
+    for token in c.parser.tokens {
+        if token.kind == .Current && !allow_current {
+            fail problem(source, token.at, token.len, "Parent properties (current:) are not allowed in this context.")
+        }
+        if token.kind == .External && schema.is_about_panos {
+            fail problem(source, token.at, token.len, "External data can't be used in this context.")
+        }
+        if (token.kind == .Property || token.kind == .Current) && schema.property(token.text) is .None {
+            fail problem(source, token.at, token.len, "Unknown property '${token.text}'. Did you mean '${closest(token.text, schema.names())}'?")
+        }
+    }
+    let part = compile_node(mut c, mut schema, root)?
+    (c, part)
+}
+
+/// The one of `names` that's the fewest edits from `name`.
+priv fn closest(name: str, names: Vec<str>) -> str {
+    let wanted = std.text.lower(name)
+    let best = ""
+    let least: u64 = std.u64.MAX
+    for known in names {
+        let distance = edits(std.text.lower(known), wanted)
+        if distance < least {
+            least = distance
+            best = known.clone()
+        }
+    }
+    best
+}
+
+/// How many letters must be added, dropped or changed to turn `a` into `b`.
+priv fn edits(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    let row: Vec<u64> = Vec.from_fn(y.len() + 1) { j => j }
+    for i in 0..x.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let changed = diagonal + (if x[i] == y[j] { 0u64 } else { 1u64 })
+            diagonal = row[j + 1]
+            let least = if row[j] < diagonal { row[j] + 1 } else { diagonal + 1 }
+            row[j + 1] = if changed < least { changed } else { least }
+        }
+    }
+    row[y.len()]
+}
+
+priv fn Compiler.add(mut c: Compiler, op: Op) -> u32 {
+    c.ops.push(op)
+    (c.ops.len() - 1).to_u32()
+}
+
+/// An error at a token.
+priv fn Compiler.wrong(c: Compiler, token: u64, detail: str) -> Invalid {
+    problem(c.parser.source, c.parser.tokens[token].at, c.parser.tokens[token].len, detail)
+}
+
+priv fn compile_node(mut c: Compiler, mut schema: vali.table.Schema, node: u64) -> Part fails { Invalid } {
+    match c.parser.nodes[node] {
+        .Literal { token } => compile_literal(mut c, mut schema, token)?
+        .Property { token } => compile_property(mut c, mut schema, token)
+        .Negative { token, operand } => {
+            let part = compile_node(mut c, mut schema, operand)?
+            let zero = Part { op: c.add(.Int { value: 0 }), type: .Int, value: .Int(0) }
+            compile_math(mut c, token, .Subtract, zero, part)?
+        }
+        .Binary { token, left, right } => {
+            let a = compile_node(mut c, mut schema, left)?
+            let b = compile_node(mut c, mut schema, right)?
+            match c.parser.tokens[token].kind {
+                .And | .Or => {
+                    if a.type != .Bool || b.type != .Bool {
+                        fail c.wrong(token, "Both sides of '${c.parser.tokens[token].text}' must be conditions.")
+                    }
+                    let is_and = c.parser.tokens[token].kind == .And
+                    let (x, y) = (condition(mut c, a), condition(mut c, b))
+                    Part { op: c.add(if is_and { .And { a: x, b: y } } else { .Or { a: x, b: y } }), type: .Bool }
+                }
+                .Eq => compile_comparison(mut c, mut schema, token, .Eq, a, b)?
+                .Neq => compile_comparison(mut c, mut schema, token, .Neq, a, b)?
+                .Lt => compile_comparison(mut c, mut schema, token, .Lt, a, b)?
+                .Lte => compile_comparison(mut c, mut schema, token, .Lte, a, b)?
+                .Gt => compile_comparison(mut c, mut schema, token, .Gt, a, b)?
+                .Gte => compile_comparison(mut c, mut schema, token, .Gte, a, b)?
+                .Plus => if a.type == .Text || b.type == .Text { join(mut c, mut schema, token, a, b)? } else { compile_math(mut c, token, .Add, a, b)? }
+                .Minus => compile_math(mut c, token, .Subtract, a, b)?
+                .Times => compile_math(mut c, token, .Multiply, a, b)?
+                .Divide => compile_math(mut c, token, .Divide, a, b)?
+                _ => compile_math(mut c, token, .Modulo, a, b)?
+            }
+        }
+        .In { token, operand, first, count } => {
+            let a = compile_node(mut c, mut schema, operand)?
+            let any: Option<Part> = .None
+            for i in 0..count {
+                let b = compile_literal(mut c, mut schema, first + 2 * i)?
+                let one = compile_comparison(mut c, mut schema, token, .Eq, a, b)?
+                any = match any {
+                    .Some(before) => .Some(Part { op: c.add(.Or { a: before.op, b: one.op }), type: .Bool })
+                    .None => .Some(one)
+                }
+            }
+            any ?? a
+        }
+    }
+}
+
+priv fn compile_literal(mut c: Compiler, mut schema: vali.table.Schema, token: u64) -> Part fails { Invalid } {
+    let text = c.parser.tokens[token].text.clone()
+    match c.parser.tokens[token].kind {
+        .Whole => {
+            let parsed: Option<i64> = try std.num.parse_i64(text)
+            let .Some(value) = parsed else { fail c.wrong(token, "'$text' is too large.") }
+            let fits = value >= std.i32.MIN.to_i64() && value <= std.i32.MAX.to_i64()
+            Part { op: c.add(.Int { value }), type: if fits { .Int } else { .Long }, value: .Int(value) }
+        }
+        .Decimal => {
+            let digits = if text.starts_with(".") { "0$text" } else { text.replace("-.", "-0.") }
+            let parsed: Option<f64> = try std.num.parse_f64(digits)
+            let .Some(value) = parsed else { fail c.wrong(token, "'$text' isn't a number.") }
+            Part { op: c.add(.Real { value }), type: .Real, value: .Real(value) }
+        }
+        .Text => {
+            let id = schema.text(text)
+            Part { op: c.add(.Int { value: id.to_i64() }), type: .Text, value: .Text(id) }
+        }
+        .Bool => {
+            let value = std.text.lower(text) == "true"
+            Part { op: c.add(.Bool { value }), type: .Bool, value: .Bool(value) }
+        }
+        _ => Part { op: c.add(.Int { value: MISSING }), type: .Null }
+    }
+}
+
+priv fn compile_property(mut c: Compiler, mut schema: vali.table.Schema, token: u64) -> Part {
+    let name = c.parser.tokens[token].text.clone()
+    if c.parser.tokens[token].kind == .External {
+        let key = schema.key(name)
+        return Part { op: 0, type: .Text, value: .External(key) }
+    }
+    let current = c.parser.tokens[token].kind == .Current
+    // compile() has checked that every property exists.
+    let (kind, source) = schema.property(name) ?? (vali.table.Kind.Text, vali.table.Source.Property(.Surface))
+    if kind == .Real {
+        let column = schema.real_column(source)
+        return Part { op: c.add(.RealColumn { column, current }), type: .Real }
+    }
+    let column = schema.int_column(source)
+    let type: Type = match kind {
+        .Bool => .Bool
+        .Text => .Text
+        .Roads => .Roads
+        .Int | .Real => .Int
+    }
+    Part { op: c.add(.IntColumn { column, current }), type, value: .Column { column, current } }
+}
+
+/// The step that tells whether a condition holds. A flag's column only gives 0 or 1.
+priv fn condition(mut c: Compiler, part: Part) -> u32 {
+    if part.value is .Column { column, current } {
+        return c.add(.Range { column, current, lo: 1, hi: 1, negate: false })
+    }
+    part.op
+}
+
+/// External data as text.
+priv fn as_text(mut c: Compiler, mut schema: vali.table.Schema, part: Part) -> Part {
+    let .External(key) = part.value else { return part }
+    let column = schema.int_column(.ExternalText(key))
+    Part { op: c.add(.IntColumn { column, current: false }), type: .Text, value: .Column { column, current: false } }
+}
+
+/// External data as a number.
+priv fn as_number(mut c: Compiler, mut schema: vali.table.Schema, part: Part) -> Part {
+    let .External(key) = part.value else { return part }
+    let column = schema.real_column(.ExternalNumber(key))
+    Part { op: c.add(.RealColumn { column, current: false }), type: .Real }
+}
+
+priv fn Type.is_number(t: Type) -> bool { t == .Int || t == .Long || t == .Real }
+
+priv fn compile_comparison(mut c: Compiler, mut schema: vali.table.Schema, token: u64, sign: Sign, a: Part, b: Part) -> Part fails { Invalid } {
+    // External data is text, unless it's compared with a number.
+    let left = if b.type.is_number() && c.parser.tokens[token].kind != .In { as_number(mut c, mut schema, a) } else { as_text(mut c, mut schema, a) }
+    let right = if a.type.is_number() { as_number(mut c, mut schema, b) } else { as_text(mut c, mut schema, b) }
+    // Year eq '2021' is fine too.
+    let (left, right) = (unquoted(mut c, schema, left, right.type), unquoted(mut c, schema, right, left.type))
+    let equality = sign == .Eq || sign == .Neq
+    if left.type.is_number() && right.type.is_number() {
+        return Part { op: compare_numbers(mut c, sign, left, right), type: .Bool }
+    }
+    let texts = left.type == .Text && right.type == .Text
+    if !equality {
+        if !texts { fail c.wrong(token, "'${c.parser.tokens[token].text}' compares two numbers or two texts.") }
+        return Part { op: c.add(.CompareTexts { sign, a: left.op, b: right.op }), type: .Bool }
+    }
+    let negate = sign == .Neq
+    if left.type == .Roads || right.type == .Roads {
+        return Part { op: compare_roads(mut c, schema, token, negate, left, right)?, type: .Bool }
+    }
+    if left.type == .Bool && right.type == .Bool {
+        let (x, y) = (truth(mut c, left), truth(mut c, right))
+        let op = c.add(.CompareInts { sign, a: x, b: y })
+        return Part { op: fold(mut c, op, sign, left, right), type: .Bool }
+    }
+    if (left.type == .Bool && right.type == .Null) || (left.type == .Null && right.type == .Bool) {
+        // Flags are never missing.
+        return Part { op: c.add(.Bool { value: negate }), type: .Bool }
+    }
+    let nulls = left.type == .Null || right.type == .Null
+    if c.is_joined(left) || c.is_joined(right) {
+        return Part { op: c.add(.CompareTexts { sign, a: left.op, b: right.op }), type: .Bool }
+    }
+    if texts || nulls {
+        let op = c.add(.CompareInts { sign, a: left.op, b: right.op })
+        return Part { op: fold(mut c, op, sign, left, right), type: .Bool }
+    }
+    fail c.wrong(token, "These can't be compared: ${left.type.words()} and ${right.type.words()}.")
+}
+
+/// The number or the flag that a written-out text stands for, if that's what it's compared with.
+priv fn unquoted(mut c: Compiler, schema: vali.table.Schema, part: Part, other: Type) -> Part {
+    let .Text(id) = part.value else { return part }
+    let text = schema.texts[id.to_u64()].clone()
+    match other {
+        .Bool => {
+            let value = std.text.eq_ignore_ascii_case(text, "true")
+            if !value && !std.text.eq_ignore_ascii_case(text, "false") { return part }
+            Part { op: c.add(.Bool { value }), type: .Bool, value: .Bool(value) }
+        }
+        .Int | .Long => {
+            let parsed: Option<i64> = try std.num.parse_i64(text)
+            let .Some(value) = parsed else { return part }
+            Part { op: c.add(.Int { value }), type: .Int, value: .Int(value) }
+        }
+        .Real => {
+            let parsed: Option<f64> = try std.num.parse_f64(text)
+            let .Some(value) = parsed else { return part }
+            Part { op: c.add(.Real { value }), type: .Real, value: .Real(value) }
+        }
+        _ => part
+    }
+}
+
+priv fn Type.words(t: Type) -> str {
+    match t {
+        .Bool => "true or false"
+        .Int | .Long | .Real => "a number"
+        .Text | .Roads => "a text"
+        .Null => "null"
+    }
+}
+
+/// A condition as 1 or 0.
+priv fn truth(mut c: Compiler, part: Part) -> u32 {
+    if part.value is .Column { .. } { return part.op }
+    c.add(.Truth { a: part.op })
+}
+
+/// A single range check instead of `op`, if it compares a column with something written out.
+priv fn fold(mut c: Compiler, op: u32, sign: Sign, a: Part, b: Part) -> u32 {
+    if a.value is .Column { column, current } {
+        if whole_value(b) is .Some(value) { return range(mut c, sign, column, current, value) }
+    }
+    if b.value is .Column { column, current } {
+        if whole_value(a) is .Some(value) { return range(mut c, mirrored(sign), column, current, value) }
+    }
+    op
+}
+
+/// The number that a column has to hold to equal this part.
+priv fn whole_value(part: Part) -> Option<i64> {
+    match part.value {
+        .Int(value) => .Some(value)
+        .Text(id) => .Some(id.to_i64())
+        .Bool(value) => .Some(if value { 1 } else { 0 })
+        _ => if part.type == .Null { .Some(MISSING) } else { .None }
+    }
+}
+
+/// The comparison that says the same with its sides swapped.
+priv fn mirrored(sign: Sign) -> Sign {
+    match sign {
+        .Lt => .Gt
+        .Lte => .Gte
+        .Gt => .Lt
+        .Gte => .Lte
+        .Eq => .Eq
+        .Neq => .Neq
+    }
+}
+
+/// Checks a column against a number with one range. Missing values are below every range, so only
+/// `neq` accepts them.
+priv fn range(mut c: Compiler, sign: Sign, column: u32, current: bool, value: i64) -> u32 {
+    let least = std.i32.MIN.to_i64() + 1
+    let most = std.i32.MAX.to_i64()
+    let (lo, hi) = match sign {
+        .Eq | .Neq => if value == MISSING { (std.i32.MIN.to_i64(), std.i32.MIN.to_i64()) } else { (value, value) }
+        .Lt => if value > most { (least, most) } else { (least, value - 1) }
+        .Lte => (least, value)
+        .Gt => if value < least { (least, most) } else { (value + 1, most) }
+        .Gte => (value, most)
+    }
+    let negate = sign == .Neq
+    if lo > most || hi < std.i32.MIN.to_i64() || lo > hi {
+        return c.add(.Range { column, current, lo: 1, hi: 0, negate })
+    }
+    let low = if lo < std.i32.MIN.to_i64() { std.i32.MIN + 1 } else { lo.to_i32() }
+    let high = if hi > most { std.i32.MAX } else { hi.to_i32() }
+    c.add(.Range { column, current, lo: low, hi: high, negate })
+}
+
+priv fn compare_numbers(mut c: Compiler, sign: Sign, a: Part, b: Part) -> u32 {
+    if a.type == .Real || b.type == .Real {
+        // A whole column against a number with decimals is still a range of whole numbers.
+        if a.value is .Column { column, current } {
+            if b.value is .Real(value) { return real_range(mut c, sign, column, current, value) }
+        }
+        if b.value is .Column { column, current } {
+            if a.value is .Real(value) { return real_range(mut c, mirrored(sign), column, current, value) }
+        }
+        if c.ops[a.op.to_u64()] is .RealColumn { column, current } {
+            if constant(b) is .Some(value) { return c.add(interval(sign, column, current, value)) }
+        }
+        if c.ops[b.op.to_u64()] is .RealColumn { column, current } {
+            if constant(a) is .Some(value) { return c.add(interval(mirrored(sign), column, current, value)) }
+        }
+        let (x, y) = (to_real(mut c, a), to_real(mut c, b))
+        return c.add(.CompareReals { sign, a: x, b: y })
+    }
+    let op = c.add(.CompareInts { sign, a: a.op, b: b.op })
+    fold(mut c, op, sign, a, b)
+}
+
+priv fn real_range(mut c: Compiler, sign: Sign, column: u32, current: bool, value: f64) -> u32 {
+    let below = value.floor()
+    let whole = value == below
+    match sign {
+        .Eq | .Neq => if whole {
+            range(mut c, sign, column, current, below.to_i64())
+        } else {
+            c.add(.Range { column, current, lo: 1, hi: 0, negate: sign == .Neq })
+        }
+        .Lt => range(mut c, if whole { .Lt } else { .Lte }, column, current, below.to_i64())
+        .Lte => range(mut c, .Lte, column, current, below.to_i64())
+        .Gt => range(mut c, .Gt, column, current, below.to_i64())
+        .Gte => range(mut c, if whole { .Gte } else { .Gt }, column, current, below.to_i64())
+    }
+}
+
+/// The number that this part is, if it's written out.
+priv fn constant(part: Part) -> Option<f64> {
+    match part.value {
+        .Int(value) => .Some(value.to_f64())
+        .Real(value) => .Some(value)
+        _ => .None
+    }
+}
+
+/// Checks a column with decimals against a number.
+priv fn interval(sign: Sign, column: u32, current: bool, value: f64) -> Op {
+    let (lo, hi) = match sign {
+        .Eq | .Neq => (value, value)
+        .Lt => (std.f64.NEG_INFINITY, -next_up(-value))
+        .Lte => (std.f64.NEG_INFINITY, value)
+        .Gt => (next_up(value), std.f64.INFINITY)
+        .Gte => (value, std.f64.INFINITY)
+    }
+    .RealRange { column, current, lo, hi, negate: sign == .Neq }
+}
+
+/// The smallest number above a finite one.
+priv fn next_up(x: f64) -> f64 {
+    if x == 0.0 { return std.f64.from_bits(1) }
+    std.f64.from_bits(if x > 0.0 { x.to_bits() + 1 } else { x.to_bits() - 1 })
+}
+
+priv fn to_real(mut c: Compiler, part: Part) -> u32 {
+    if part.type == .Real { return part.op }
+    c.add(.ToReal { a: part.op })
+}
+
+/// `HighwayType eq 'Motorway'` asks whether the location is on a motorway, whatever else it's on.
+priv fn compare_roads(mut c: Compiler, schema: vali.table.Schema, token: u64, negate: bool, a: Part, b: Part) -> u32 fails { Invalid } {
+    if a.value is .Column { column, current } {
+        if b.value is .Text(id) {
+            return c.add(.Flags { column, current, flags: road_flags(schema.texts[id.to_u64()]), negate })
+        }
+        if a.type == .Roads && b.type == .Roads {
+            if b.value is .Column { column: other, current: other_current } {
+                return c.add(.Within { a: column, a_current: current, b: other, b_current: other_current, negate })
+            }
+        }
+    }
+    fail c.wrong(token, "HighwayType can only be compared with a text, such as 'Motorway'.")
+}
+
+/// Every type of road, in the order of the flags they're stored as.
+pub const ROADS: [str; 16] = [
+    "Motorway"
+    "Trunk"
+    "Primary"
+    "Secondary"
+    "Tertiary"
+    "Motorway_link"
+    "Trunk_link"
+    "Primary_link"
+    "Secondary_link"
+    "Tertiary_link"
+    "Unclassified"
+    "Residential"
+    "Living_street"
+    "Service"
+    "Track"
+    "Road"
+]
+
+/// The flags of a road type, or of several with commas between. An unknown name has none, which
+/// every location matches.
+priv fn road_flags(names: str) -> i32 {
+    if vali.text.parse_int(names) is .Some(flags) { return flags }
+    let flags: i32 = 0
+    for name in names.split(",") {
+        let known = std.text.eq_ignore_ascii_case(name.trim(), "Unknown")
+        for i in 0..ROADS.len() {
+            if std.text.eq_ignore_ascii_case(name.trim(), ROADS[i]) {
+                flags = flags | (1i32 << i.to_i32())
+                known = true
+            }
+        }
+        if !known { return 0 }
+    }
+    flags
+}
+
+/// Whether this part is a text that isn't among the table's.
+priv fn Compiler.is_joined(c: Compiler, part: Part) -> bool { c.ops[part.op.to_u64()] is .Join { .. } }
+
+/// Two parts in a row, as a text.
+priv fn join(mut c: Compiler, mut schema: vali.table.Schema, token: u64, a: Part, b: Part) -> Part fails { Invalid } {
+    let (x, y) = (written_out(mut c, mut schema, token, a)?, written_out(mut c, mut schema, token, b)?)
+    Part { op: c.add(.Join { a: x, b: y }), type: .Text }
+}
+
+/// The step that gives a part as a text.
+priv fn written_out(mut c: Compiler, mut schema: vali.table.Schema, token: u64, part: Part) -> u32 fails { Invalid } {
+    let part = as_text(mut c, mut schema, part)
+    match part.type {
+        .Text | .Null => part.op
+        .Int | .Long => c.add(.IntText { a: part.op })
+        .Real => c.add(.RealText { a: part.op })
+        .Bool => {
+            let a = condition(mut c, part)
+            c.add(.FlagText { a })
+        }
+        .Roads => fail c.wrong(token, "HighwayType can't be joined with a text.")
+    }
+}
+
+priv fn compile_math(mut c: Compiler, token: u64, math: Math, a: Part, b: Part) -> Part fails { Invalid } {
+    if !a.type.is_number() || !b.type.is_number() {
+        fail c.wrong(token, "'${c.parser.tokens[token].text}' only works on numbers.")
+    }
+    if a.type == .Real || b.type == .Real {
+        let (x, y) = (to_real(mut c, a), to_real(mut c, b))
+        return Part { op: c.add(.RealMath { math, a: x, b: y }), type: .Real }
+    }
+    let wide = a.type == .Long || b.type == .Long
+    Part { op: c.add(.IntMath { math, a: a.op, b: b.op, wide }), type: if wide { .Long } else { .Int } }
+}

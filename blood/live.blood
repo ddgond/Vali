@@ -1,0 +1,247 @@
+/// Making a map by looking for panoramas at Google, instead of choosing from Vali's own data.
+namespace vali.live
+
+/// Why there's no map, or only a part of it.
+@derive(Eq, Show)
+pub struct Stopped {
+    pub message: str
+}
+
+pub struct Options {
+    /// The folder with all data. The points along roads go there too.
+    pub data: str
+    pub seed: u64 = 0
+}
+
+/// How far from a panorama to look for those that it leads to, in metres, and how many steps to go
+/// from one to the next.
+const LINK_RADIUS: i32 = 100
+const STEPS: u64 = 6
+
+/// How many batches of requests to make before the locations are saved.
+const BATCHES: u64 = 20
+
+/// What it takes to look for locations, and those that were found.
+priv struct Search {
+    plan: Plan
+    areas: Areas
+    found: Found
+    path: str
+    watch: vali.stop.Watch
+    rng: std.rand.Rng
+}
+
+/// Reads a definition, looks for locations until there are enough, and writes them next to it.
+/// Those from an earlier run count too.
+pub fn run(path: str, o: Options) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let plan = read_plan(path)?
+    let stem = if path.ends_with(".json") { path[..path.len() - 5].clone() } else { path.clone() }
+    let output = "$stem-locations.json"
+    let s = Search { areas: read_areas(plan.d.geojson)?, plan, found: read_found(output)?, path: output.clone(), watch: vali.stop.watch(), rng: std.rand.seeded(o.seed) }
+    if s.areas.is_empty() { get_roads(s.plan.d, o.data)? }
+    if s.found.len() > 0 { vali.print.say("Going on from the ${thousands(s.found.len())} locations in $output\n") }
+
+    for (country, count) in goals(s.plan.d) {
+        if s.watch.should_stop() { break }
+        s.fill(country, count.to_u64() * s.plan.d.overshoot.to_u64(), o.data)?
+    }
+    if s.found.len() == 0 { fail Stopped { message: "No locations were found." } }
+    vali.print.say("${thousands(s.found.len())} locations saved to $output\n")
+    if s.plan.d.min_distance is .Some(metres) {
+        let (json, count) = s.spread(metres)
+        write_file("$stem-locations-distributed.json", json)?
+        vali.print.say("${thousands(count)} locations that are at least ${thousands(metres.to_u64())} m apart saved to $stem-locations-distributed.json\n")
+    }
+}
+
+priv fn read_plan(path: str) -> Plan needs { std.sys.Fs } fails { Stopped } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Stopped { message: "File $path does not exist." } }
+    try { plan(vali.definition.read_live(vali.json.parse(bytes)?)?)? } catch {
+        std.json.Bad { at, expected, .. } => fail Stopped { message: "$path isn't valid JSON: expected $expected on line ${vali.json.line_of(bytes, at)}." }
+        vali.json.Invalid { message } => fail Stopped { message }
+        Stopped { message } => fail Stopped { message }
+    }
+}
+
+/// How many locations to find in each country, in the order of the definition.
+priv fn goals(d: vali.definition.Live) -> Vec<(str, i32)> { [(code.clone(), d.countries.get(code) ?? 0) for code in d.countries.keys()] }
+
+/// Gets the points along roads, and makes sure that there are some in every country.
+priv fn get_roads(d: vali.definition.Live, data: str) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    try { vali.roads.ensure(data)? } catch { vali.roads.Failed { message } => fail Stopped { message } }
+    let with_roads = vali.roads.countries(data)
+    let without = [code.clone() for code in d.countries.keys() if !with_roads.contains(code)]
+    if !without.is_empty() {
+        fail Stopped { message: "Country code(s) do not have road data available and are not supported: ${std.text.join(without, ", ")}. With geoJsonFiles, they work too." }
+    }
+}
+
+/// Looks for locations in a country until there are `goal`, or someone wants to stop.
+priv fn Search.fill(mut s: Search, country: str, goal: u64, data: str) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let count = s.found.count(country)
+    if count >= goal { return }
+    let name = vali.data.country_name(country)
+    let roads = if s.areas.is_empty() {
+        try { vali.roads.read(data, country)? } catch { vali.roads.Failed { message } => fail Stopped { message } }
+    } else {
+        vali.distribute.Points {}
+    }
+    let order: Vec<u32> = Vec.from_fn(roads.len()) { i => i.to_u32() }
+    let options = s.plan.google.clone()
+    options.country = country.clone()
+    options.needs_description = options.needs_description && !vali.rules.is_fine_without_description(country)
+    let most = std.num.min(s.plan.d.batch_size.to_u64(), std.num.min(options.parallel, vali.google.MOST_AT_ONCE) * BATCHES)
+    while count < goal && !s.watch.should_stop() {
+        let places = if s.areas.is_empty() { near_roads(roads, mut order, most, s.plan.d.box_precision, mut s.rng) } else { s.areas.pick(most, mut s.rng) }
+        if places.is_empty() { fail Stopped { message: "The polygons in geoJsonFiles are too small to find a place in them." } }
+        let results = try { s.explore(places, mut options, "$name: ${thousands(count)} of ${thousands(goal)} locations")? } catch {
+            vali.google.Unreachable { message } => {
+                vali.print.progress("")
+                let kept = if s.found.len() == 0 { "" } else { "\nThe ${thousands(s.found.len())} locations so far are in ${s.path}. Run this again to go on from there." }
+                fail Stopped { message: "$message$kept" }
+            }
+        }
+        s.add(country, results)
+        s.watch.remind()
+        count = s.found.count(country)
+        s.found.save(s.path)?
+        if !std.sys.Stdio.is_tty(1) { vali.print.say("$name: ${thousands(count)} of ${thousands(goal)} locations\n") }
+    }
+    vali.print.progress("")
+    if std.sys.Stdio.is_tty(1) { vali.print.say("$name: ${thousands(count)} locations\n") }
+}
+
+/// Looks places up. If someone wants to stop, the rest of them don't matter any more.
+priv fn look_up(places: Vec<vali.google.Place>, mut o: vali.google.Options, watch: vali.stop.Watch, mut rng: std.rand.Rng, text: str) -> Vec<(vali.google.Verdict, vali.panos.Pano)> needs { http.Client, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { vali.google.Unreachable } {
+    let total = thousands(places.len())
+    vali.google.look_up(places, mut o, mut rng) { done =>
+        vali.print.progress("$text (${thousands(done)} of $total places)")
+        !watch.should_stop()
+    }?
+}
+
+/// Looks places in a country up and, if the definition says so, what the panoramas there lead to,
+/// what those lead to, and so on.
+priv fn Search.explore(mut s: Search, places: Vec<vali.google.Place>, mut o: vali.google.Options, text: str) -> Vec<(vali.google.Verdict, vali.panos.Pano)> needs { http.Client, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { vali.google.Unreachable } {
+    let results = look_up(places, mut o, s.watch, mut s.rng, text)?
+    if !o.links { return results }
+    let options = vali.google.Options { radius: LINK_RADIUS, avoids_bad_cam: false, ..o.clone() }
+    let seen: Set<str> = Set.new()
+    // Where the results of the last step start.
+    let start: u64 = 0
+    for step in 1..=STEPS {
+        let next: Vec<vali.google.Place> = []
+        for i in start..results.len() {
+            if results[i].0 != .Valid { continue }
+            for link in results[i].1.links {
+                if s.found.ids.contains(link.id) || !seen.insert(link.id.clone()) { continue }
+                next.push(vali.google.Place { lat: link.lat, lng: link.lng })
+            }
+        }
+        if next.is_empty() || s.watch.should_stop() { break }
+        start = results.len()
+        results.append_move(look_up(next, mut options, s.watch, mut s.rng, "$text, links $step of $STEPS")?)
+    }
+    results
+}
+
+/// Adds those panoramas to the locations that the definition asks for.
+priv fn Search.add(mut s: Search, country: str, results: Vec<(vali.google.Verdict, vali.panos.Pano)>) {
+    let positions: Set<str> = Set.new()
+    for (verdict, pano) in results {
+        let is_accepted = match verdict {
+            .Valid => s.plan.d.coverage != "Unofficial"
+            .Unofficial => s.plan.d.coverage == "Unofficial" || s.plan.d.coverage == "All"
+            _ => false
+        }
+        if !is_accepted || pano.country != country || s.found.ids.contains(pano.id) || !s.plan.wants(pano) || !s.areas.cover(pano.lat, pano.lng) { continue }
+        // Several dates at one place are one location.
+        if !positions.insert("${pano.lat},${pano.lng}") { continue }
+        let json = s.plan.write(pano, mut s.rng)
+        s.found.add(pano.lat, pano.lng, country, pano.id, json)
+    }
+}
+
+/// Whether a panorama has the right properties and is from the right time.
+pub fn Plan.wants(mut p: Plan, pano: vali.panos.Pano) -> bool {
+    let month = pano.year * 12 + pano.month - 1
+    if p.from is .Some(from) && month < from { return false }
+    if p.to is .Some(to) && (month > to || pano.month < 1) { return false }
+    p.condition.holds(pano)
+}
+
+/// A panorama as a location of the map. What's random about it is decided here, once.
+pub fn Plan.write(p: Plan, pano: vali.panos.Pano, mut rng: std.rand.Rng) -> std.bytes.Bytes {
+    let d = p.d.clone()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"lat\":")
+    vali.text.push_double(mut out, pano.lat)
+    out.push_str(",\"lng\":")
+    vali.text.push_double(mut out, pano.lng)
+    out.push_str(",\"heading\":")
+    let delta = (d.heading_delta ?? 0).to_f64()
+    let heading = match d.heading_mode {
+        "DrivingDirection" => pano.driving_direction.to_f64() + delta
+        "Random" => rng.below(359).to_f64()
+        _ => ((pano.heading + delta) * 100.0).round() / 100.0
+    }
+    vali.text.push_double(mut out, heading)
+    let zoom: Option<f64> = if d.zoom_mode == "Random" { .Some(between(((d.zoom_min ?? MIN_ZOOM) * 100.0).to_i64(), ((d.zoom_max ?? MAX_ZOOM) * 100.0).to_i64(), mut rng).to_f64() / 100.0) } else { d.zoom }
+    if zoom is .Some(zoom) {
+        out.push_str(",\"zoom\":")
+        vali.text.push_double(mut out, zoom)
+    }
+    let pitch: Option<i64> = if d.pitch_mode == "Random" { .Some(between((d.pitch_min ?? -89).to_i64(), (d.pitch_max ?? 89).to_i64(), mut rng)) } else if d.pitch is .Some(pitch) { .Some(pitch.to_i64()) } else { .None }
+    if pitch is .Some(pitch) { out.push_str(",\"pitch\":$pitch") }
+    let l = vali.table.Location.blank()
+    l.country = pano.country.clone()
+    pano.put_into(mut l)
+    let tags = p.tags.of(l)
+    if !tags.is_empty() {
+        out.push_str(",\"extra\":{\"tags\":[")
+        for i in 0..tags.len() {
+            if i > 0 { out.push_byte(',') }
+            vali.text.push_json_str(mut out, tags[i])
+        }
+        out.push_str("]}")
+    }
+    out.push_str(",\"panoId\":")
+    vali.text.push_json_str(mut out, pano.id)
+    out.push_str(",\"countryCode\":")
+    vali.text.push_json_str(mut out, pano.country)
+    out.push_byte('}')
+    out
+}
+
+/// A random whole number, from `low` up to but not including `high` unless they're the same.
+priv fn between(low: i64, high: i64, mut rng: std.rand.Rng) -> i64 {
+    if high > low { low + rng.below((high - low).to_u64()).to_i64() } else { low }
+}
+
+/// For each country as many locations as it should have, if there are that many far enough apart.
+/// Returns them as JSON, and how many there are.
+priv fn Search.spread(mut s: Search, metres: i32) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for (country, goal) in goals(s.plan.d) {
+        let order = s.found.in_country(country)
+        s.rng.shuffle(mut order)
+        let kept = vali.distribute.place_evenly(s.found.points.select(order), metres)
+        s.rng.shuffle(mut kept)
+        for i in 0..std.num.min(goal.to_u64(), kept.len()) {
+            out.push_byte(if count == 0 { '[' } else { ',' })
+            let (from, to) = s.found.spans[order[kept[i].to_u64()].to_u64()]
+            out.push_bytes(s.found.json.view_range(from, to))
+            count += 1
+        }
+    }
+    if count == 0 { out.push_byte('[') }
+    out.push_byte(']')
+    (out, count)
+}
+
+priv fn write_file(path: str, json: std.bytes.Bytes) needs { std.sys.Fs } fails { Stopped } {
+    try { std.sys.Fs.write_atomic(path, json)? } catch { std.sys.IoError { .. } => fail Stopped { message: "$path can't be written." } }
+}
+
+priv fn thousands(n: u64) -> str { vali.text.thousands(n.to_i64()) }

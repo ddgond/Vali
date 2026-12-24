@@ -1,0 +1,151 @@
+namespace vali.download
+
+/// These words as the server has them: packed with the bzip2 tool.
+const ONE: str = "425a6839314159265359cfbaa0b4000001910040000201a000219a68334d0cbc5dc914e142433eea82d0"
+const TWO: str = "425a6839314159265359991e7ae100000111804000000084802000219a68334d073c5dc914e142426479eb84"
+const THREE: str = "425a6839314159265359b66e535c000002918040000240140020002183419a08b01c5dc914e14242d9b94d70"
+
+const LISTED: str = r#"[{"key": "FO/FO+Vágar region.zip", "uploaded": "2026-09-01T10:00:00.250Z", "size": 40},
+    {"key": "FO/FO+Sandoy region.zip", "uploaded": "2026-09-01T10:00:00Z", "size": 41}, {"key": "FO/../../secret.zip", "uploaded": "2026-09-01T10:00:00Z"}]"#
+const UPDATES: str = r#"[{"key": "FO/2026-10-02-FO+Vágar region.zip", "uploaded": "2026-10-02T10:00:00Z", "size": 40}]"#
+
+/// Lets the server have a file.
+priv fn serve(path: str, hex: str) needs { http.ClientStubCtrl } fails { std.Malformed } {
+    http.ClientStubCtrl.on_bytes(.Get, .Exact { path: path.clone() }, 200, std.enc.hex_decode_vec(hex)?)
+}
+
+/// Lets the server have nothing but lists.
+priv fn serve_lists(files: str, updates: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_get("/list-countries/FO", 200, files)
+    http.ClientStubCtrl.on_get("/list-country-updates/FO", 200, updates)
+}
+
+/// Lets the server have two regions, and an update for one of them.
+priv fn serve_all(files: str, updates: str) needs { http.ClientStubCtrl } fails { std.Malformed } {
+    serve_lists(files, updates)
+    serve("/countries-v2/FO/FO%2BV%C3%A1gar%20region.zip", ONE)?
+    serve("/countries-v2/FO/FO%2BSandoy%20region.zip", TWO)?
+    serve("/country-updates-v2/FO/2026-10-02-FO%2BV%C3%A1gar%20region.zip", THREE)?
+}
+
+priv fn content(name: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/data/FO/$name")
+    text ?? "none"
+}
+
+/// Why a country can't be downloaded.
+priv fn problem() -> str needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try { run("/data", ["FO"], false, false)?; "" } catch { Failed { message } => message }
+}
+
+test "a country's files come with their updates, once" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        serve_all(LISTED, UPDATES)?
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one three "
+        assert content("FO+Sandoy region.bin") == "two "
+        assert std.sys.Fs.list("/data/FO")?.len() == 3
+        assert content("downloads.json").contains("\"lastWriteTimeUtc\": \"2026-09-01T10:00:00.25Z\"")
+        assert std.sys.Stdio.Capture.stdout_text()? == "Downloading Faroe Islands: 3 files, 1 kB\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        http.ClientStubCtrl.clear_requests()
+        run("/data", ["FO"], false, false)?
+        assert http.ClientStubCtrl.request_count() == 2
+        assert content("FO+Vágar region.bin") == "one three "
+        assert std.sys.Stdio.Capture.stdout_text()? == "Everything is up to date.\n"
+    }
+}
+
+test "only what's new is downloaded" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        serve_all(LISTED, "[]")?
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one "
+        serve_all(LISTED, UPDATES)?
+        http.ClientStubCtrl.clear_requests()
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one three "
+        assert http.ClientStubCtrl.request_count() == 3
+        // A newer file replaces the old one and what was added to it.
+        serve_all(LISTED.replace("2026-09-01T10:00:00.250Z", "2026-11-01T10:00:00Z"), "[]")?
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one "
+        assert !content("downloads.json").contains("2026-10-02")
+    }
+}
+
+test "files can be downloaded again without repeating updates" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        serve_all(LISTED, UPDATES)?
+        run("/data", ["FO"], false, false)?
+        http.ClientStubCtrl.clear_requests()
+        run("/data", ["FO"], false, true)?
+        assert http.ClientStubCtrl.request_count() == 4
+        assert content("FO+Vágar region.bin") == "one three "
+        run("/data", ["FO"], true, false)?
+        assert content("FO+Vágar region.bin") == "one three "
+        assert content("FO+Sandoy region.bin") == "two "
+    }
+}
+
+test "regions that the server no longer has are removed, unless it has none" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        serve_all(LISTED, "[]")?
+        run("/data", ["FO"], false, false)?
+        serve_lists("[]", "[]")
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Sandoy region.bin") == "two "
+        serve_lists(r#"[{"key": "FO/FO+Vágar region.zip", "uploaded": "2026-09-01T10:00:00.250Z", "size": 40}]"#, "[]")
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one "
+        assert content("FO+Sandoy region.bin") == "none"
+    }
+}
+
+test "the .NET version's list of files counts" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/data/FO")?
+        std.sys.Fs.write("/data/FO/FO+Vágar region.bin", std.bytes.of_str("mine "))?
+        std.sys.Fs.write("/data/FO/FO+Sandoy region.bin", std.bytes.of_str("old "))?
+        std.sys.Fs.write("/data/FO/downloads.json", std.bytes.of_str(r#"{"files": [{"name": "FO\u002BV\u00E1gar region", "lastWriteTimeUtc": "2026-09-01T10:00:00.25Z"}, {"name": "FO\u002BSandoy region", "lastWriteTimeUtc": "2026-08-31T10:00:00Z"}]}"#))?
+        serve_all(LISTED, "[]")?
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "mine "
+        assert content("FO+Sandoy region.bin") == "two "
+    }
+}
+
+test "failures say what went wrong, and leave what was there" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        assert problem().starts_with("list-countries/FO can't be downloaded. ")
+        serve_all(LISTED, "[]")?
+        run("/data", ["FO"], false, false)?
+        serve_lists(LISTED.replace("2026-09-01", "2026-11-01"), "[]")
+        http.ClientStubCtrl.on_get("/countries-v2/FO/FO%2BSandoy%20region.zip", 404, "")
+        assert problem() == "countries-v2/FO/FO+Sandoy region.zip can't be downloaded. The server answered with status 404."
+        serve_lists(LISTED.replace("2026-09-01", "2026-11-01"), "[]")
+        serve("/countries-v2/FO/FO%2BSandoy%20region.zip", TWO[..60])?
+        assert problem() == "FO/FO+Sandoy region.zip can't be unpacked. The file is cut short."
+        assert content("FO+Sandoy region.bin") == "two "
+        assert content("FO+Sandoy region.bin.part") == "none"
+    }
+}
+
+test "maps get only the regions that they need" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        serve_all(LISTED, UPDATES)?
+        ensure("/data", "FO", ["Vágar region"])?
+        assert content("FO+Vágar region.bin") == "one "
+        assert content("FO+Sandoy region.bin") == "none"
+        http.ClientStubCtrl.clear_requests()
+        ensure("/data", "FO", ["Vágar region"])?
+        assert http.ClientStubCtrl.request_count() == 0
+        let message = try { ensure("/data", "FO", ["Vágar region", "Atlantis"])?; "" } catch { Failed { message } => message }
+        assert message == "The server has no data for Atlantis."
+        // Later the updates come too.
+        run("/data", ["FO"], false, false)?
+        assert content("FO+Vágar region.bin") == "one three "
+        assert content("FO+Sandoy region.bin") == "two "
+    }
+}

@@ -1,0 +1,51 @@
+/// Ending long work early with the keyboard, keeping what's done by then.
+namespace vali.stop
+
+const HINT: str = "To stop early, type s and press Enter.\n"
+
+/// Work that takes less than this is done before anyone could stop it.
+const SHORT: std.time.Duration = std.time.Duration { ns: 3000000000 }
+
+/// Watches for someone typing `s` and Enter.
+///
+/// The terminal stays as it is, so that Ctrl+C works as always and nothing has to be put back.
+pub struct Watch {
+    /// Whether there's a keyboard: input that comes from elsewhere is left alone.
+    is_on: bool = false
+    started: std.time.Timer
+    /// Whether people were told about this.
+    is_known: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    is_asked: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    /// Whether a thread is reading what was typed.
+    is_busy: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+pub fn watch() -> Watch needs { std.sys.Clock, std.sys.Stdio } { Watch { is_on: std.sys.Stdio.is_tty(0), started: std.time.Timer.start() } }
+
+/// Tells people how to stop, once, when the work turns out not to be short.
+pub fn Watch.remind(w: Watch) needs { std.sys.Clock, std.sys.Stdio } {
+    if !w.is_on || w.is_known.load(.Relaxed) || w.started.elapsed_ns() < SHORT.ns.to_u64() { return }
+    if !w.is_known.swap(true, .Relaxed) { vali.print.say(HINT) }
+}
+
+/// Whether anyone has asked to stop. This never waits, and any thread can ask it.
+pub fn Watch.should_stop(w: Watch) -> bool needs { std.sys.Poll, std.sys.Stdio } {
+    if w.is_asked.load(.Relaxed) { return true }
+    if !w.is_on || w.is_busy.swap(true, .Acquire) { return false }
+    let typed: Option<str> = try typed()
+    if (typed ?? "").split("\n").any({ line => line.trim() == "s" || line.trim() == "S" }) { w.is_asked.store(true, .Relaxed) }
+    w.is_busy.store(false, .Release)
+    w.is_asked.load(.Relaxed)
+}
+
+/// The lines that were typed since the last time.
+priv fn typed() -> str needs { std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0 { return "" }
+    let input = std.bytes.Bytes.new()
+    std.sys.Stdio.read_in_max(mut input, 4096)?
+    std.text.from_utf8_lossy(input)
+}

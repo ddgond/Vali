@@ -1,0 +1,53 @@
+namespace vali.stop
+
+/// A keyboard that always has something to read.
+layer Typed: std.sys.Poll {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { 1 }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+test "it stops once someone typed s and Enter" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Typed } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let w = watch()
+        assert !w.should_stop()
+        std.sys.Stdio.Capture.feed_text("so\n")
+        assert !w.should_stop()
+        std.sys.Stdio.Capture.feed_text("\n s \n")
+        assert w.should_stop()
+        assert w.should_stop() && std.sys.Stdio.Capture.stdin_left() == 0
+    }
+}
+
+test "people are told how to stop, once and only if it takes long" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Typed } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let w = watch()
+        w.remind()
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        std.sys.Clock.TestControl.advance(std.time.seconds(4))
+        w.remind()
+        w.remind()
+        assert std.sys.Stdio.Capture.stdout_text()? == "\r\x1b[KTo stop early, type s and press Enter.\n"
+    }
+}
+
+test "nobody is waited for" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Poll.Test } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("s\n")
+        assert !watch().should_stop()
+    }
+}
+
+test "input that isn't from a keyboard is left alone" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Typed } {
+        std.sys.Stdio.Capture.feed_text("s\n")
+        assert !watch().should_stop()
+        assert std.sys.Stdio.Capture.stdin_left() == 2
+    }
+}

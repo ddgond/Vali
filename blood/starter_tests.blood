@@ -1,0 +1,27 @@
+namespace vali.starter
+
+/// What `create` says to these answers: where the file is, or why there's none.
+priv fn answered(answers: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed_text(answers)
+    try { create()? } catch { Failed { message } => message }
+}
+
+test "a new definition is one that can be used" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert answered("li, europe\nmine\n") == "mine.json"
+        let d = vali.defaults.apply(vali.definition.read(vali.json.parse(std.sys.Fs.read("mine.json")?)?)?)
+        vali.validate.check(d)?
+        assert d.country_codes.contains("LI") && d.country_codes.contains("FR") && !d.country_codes.contains("US")
+        assert d.strategy.goal == 10000
+        assert std.sys.Stdio.Capture.stdout_text()?.ends_with("What should the file be called? (li.json): ")
+    }
+}
+
+test "the first country names the file, and no file is replaced" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        assert answered("SE\n\n") == "SE.json"
+        assert answered("SE\n\n") == "SE.json already exists. Remove it or choose a different name."
+        assert answered("SE") == "There's no file without an answer."
+        assert answered("") == "There's no file without an answer."
+    }
+}

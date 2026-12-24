@@ -1,0 +1,167 @@
+/// Tests of the whole program on a small country with made-up data. The maps they expect are what the
+/// .NET version makes of the same files.
+namespace vali.generate
+
+/// What a map leaves behind.
+priv struct Made {
+    locations: str
+    subdivisions: str
+    console: str
+}
+
+/// Makes a map of the two subdivisions. `definition` has the rest. Without a seed it's deterministic.
+priv fn make_map(definition: str, seed: Option<u64>) -> Made fails { Stopped, std.sys.IoError, std.Malformed } {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Poll.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        prepare(definition)?
+        run("/map.json", Options { data: "/data", deterministic: seed is .None, seed: seed ?? 0 })?
+        Made {
+            locations: std.sys.Fs.read_text_os(std.path.OsPath.from_str("/map-locations.json"))?
+            subdivisions: std.sys.Fs.read_text_os(std.path.OsPath.from_str("/map-subdivision-distribution.txt"))?
+            console: std.sys.Stdio.Capture.stdout_text()?
+        }
+    }
+}
+
+/// Writes the data and the definition of a map of the two subdivisions.
+priv fn prepare(definition: str) needs { http.ClientStubCtrl, std.sys.Fs } fails { std.sys.IoError } {
+    http.ClientStubCtrl.on_get("/list-countries/LI", 200, "[]")
+    // Every location that's looked up has this panorama.
+    http.ClientStubCtrl.on_post("/$$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService/SingleImageSearch", 200, vali.google.found(vali.google.Sample {}))
+    std.sys.Fs.create_dir("/data")?
+    std.sys.Fs.create_dir("/data/LI")?
+    std.sys.Fs.write("/data/LI/LI+LI-01.bin", vali.samples.data_file("LI-01", vali.samples.BALZERS))?
+    std.sys.Fs.write("/data/LI/LI+LI-07.bin", vali.samples.data_file("LI-07", vali.samples.SCHAAN))?
+    std.sys.Fs.write("/map.json", std.bytes.of_str("{\"countryCodes\": [\"LI\"], \"subdivisionInclusions\": {\"LI\": [\"LI-01\", \"LI-07\"]},\n$definition}"))?
+}
+
+/// The latitudes of a map's locations, which tell them apart.
+priv fn latitudes(map: str) -> str {
+    let out: Vec<str> = []
+    for part in map.split("{\"lat\":") {
+        if part != "[" { out.push(part[..5].clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+/// Why there's no map.
+priv fn refusal(definition: str) -> str {
+    try { make_map(definition, .None)?; "" } catch {
+        Stopped { message } => message
+        _ => "something else"
+    }
+}
+
+test "a map has the locations that pass, with what the output asks for" {
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 6, "minMinDistance": 25},
+        "globalLocationFilter": "Year gte 2012",
+        "output": {"locationTags": ["Year", "SubdivisionCode"], "globalHeadingExpression": "DrivingDirectionAngle + 90", "panoIdCountryCodes": ["LI"], "globalZoom": 1.5}"#, .None)?
+    assert made.locations == r#"[{"lat":47.06,"lng":9.5,"heading":30,"zoom":1.5,"extra":{"tags":["2015","LI-01"]},"panoId":"pano-10"},{"lat":47.16,"lng":9.51,"heading":30,"zoom":1.5,"extra":{"tags":["2022","LI-07"]},"panoId":"pano-50"},{"lat":47.18,"lng":9.51,"heading":30,"zoom":1.5,"extra":{"tags":["2023","LI-07"]},"panoId":"pano-60"}]"#
+    assert made.subdivisions == "LI-01\t1\t1\t75000m.\nLI-07\t2\t5\t25m.\n"
+    assert made.console.contains("[done] LI-07         2/5      -3 (-60%)\n")
+    assert made.console.contains("[done] LI-01         1/1      100%\n")
+    assert made.console.ends_with("     3 locations saved to /map-locations.json\nRegions short of goal (≥5% and ≥3 below target):\n  LI       3 / 6      -3 (-50%)\n    LI-07        2 / 5     -3 (-60%)  Schaan\n")
+}
+
+test "preferences get their share, and tag what they picked" {
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 12, "minMinDistance": 25},
+        "globalLocationPreferenceFilters": [{"expression": "Buildings100 gt 5", "percentage": 50, "locationTag": "town"}, {"expression": "*", "fill": true, "locationTag": "rest"}]"#, .None)?
+    assert made.locations == r#"[{"lat":47.06,"lng":9.5,"heading":90,"extra":{"tags":["town"]}},{"lat":47.05,"lng":9.5,"heading":90,"extra":{"tags":["rest"]}},{"lat":47.17,"lng":9.51,"heading":90,"extra":{"tags":["town"]}},{"lat":47.16,"lng":9.51,"heading":90,"extra":{"tags":["town"]}},{"lat":47.18,"lng":9.51,"heading":90,"extra":{"tags":["rest"]}}]"#
+    assert made.subdivisions == "LI-01\t2\t2\t1000m.\nLI-07\t3\t10\t25m.\n"
+}
+
+test "neighbours decide what's usable" {
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 60, "minMinDistance": 25},
+        "neighborFilters": [{"radius": 50, "expression": "", "limit": 1, "bound": "gte"}]"#, .None)?
+    assert latitudes(made.locations) == "47.06"
+    assert made.subdivisions == "LI-01\t1\t10\t25m.\n"
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 60, "minMinDistance": 25},
+        "neighborFilters": [{"radius": 50, "expression": "", "bound": "none"}]"#, .None)?
+    assert latitudes(made.locations) == "47.05 47.17 47.16 47.18"
+}
+
+test "every strategy makes its map" {
+    let made = make_map(r#""distributionStrategy": {"key": "MaxCountByFixedMinDistance", "fixedMinDistance": 100}"#, .None)?
+    assert latitudes(made.locations) == "47.06 47.05 47.17 47.16 47.18"
+    assert made.subdivisions == "LI-01\t2\t36\t100m.\nLI-07\t3\t178\t100m.\n"
+    let made = make_map(r#""distributionStrategy": {"key": "EvenlyByDistanceWithinCountry", "fixedMinDistance": 5000}"#, .None)?
+    assert latitudes(made.locations) == "47.06 47.17"
+    assert made.subdivisions == "LI-01\t1\t-1\t5000m.\nLI-07\t1\t0\t0m.\n"
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 4, "minMinDistance": 25, "treatCountriesAsSingleSubdivision": ["LI"]}"#, .None)?
+    assert latitudes(made.locations) == "47.06 47.05 47.17 47.16"
+    assert made.subdivisions == "LI-01\t2\t4\t1000m.\nLI-07\t2\t0\t0m.\n"
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByCoverageDensity", "locationCountGoal": 12, "minMinDistance": 25},
+        "subdivisionLocationFilters": {"LI": {"LI-07": "Year gt 2010"}}"#, .None)?
+    assert latitudes(made.locations) == "47.06 47.05 47.16 47.18"
+}
+
+test "without a fixed order, each seed gives its own map" {
+    let seen: Vec<str> = []
+    for seed in 0u64..30 {
+        let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 1, "minMinDistance": 25},
+            "subdivisionDistribution": {"LI": {"LI-07": 1}}"#, .Some(seed))?
+        assert made.subdivisions.starts_with("LI-07\t1\t1\t")
+        let picked = latitudes(made.locations)
+        if !seen.contains(picked) { seen.push(picked) }
+    }
+    seen.sort_unstable()
+    assert seen == ["47.16", "47.17", "47.18"]
+}
+
+test "a used location keeps others away, and lists that don't exist yet are fine" {
+    let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 60, "minMinDistance": 25},
+        "usedLocationsPaths": ["/yet-to-come.json"]"#, .None)?
+    assert latitudes(made.locations) == "47.06 47.05 47.17 47.16 47.18"
+}
+
+/// A keyboard where something was typed while the first region was worked on.
+layer TypedLater: std.sys.Poll {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    fn wait(mut _p: std.sys.Poller, mut _out: Vec<std.sys.PollEvent>, _timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { if asked.fetch_add(1, .Relaxed) > 0 { 1 } else { 0 } }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}
+
+test "stopping early keeps the regions that are done" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, TypedLater, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        prepare(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 60, "minMinDistance": 25}"#)?
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("s\n")
+        std.sys.Clock.TestControl.set_step(std.time.seconds(5))
+        run("/map.json", Options { data: "/data", deterministic: true })?
+        assert latitudes(std.sys.Fs.read_text("/map-locations.json")?) == "47.06 47.05"
+        let said = std.sys.Stdio.Capture.stdout_text()?
+        assert said.contains("1 of 2 regions") && said.contains("To stop early, type s and press Enter.\n")
+        assert said.contains("Stopped early, so the map only has the 2 locations from 1 of 2 regions.\n")
+        // The other region isn't short of its goal: it wasn't its turn yet.
+        assert said.contains("LI-01") && !said.contains("LI-07")
+    }
+}
+
+test "a map can have the panoramas that Google has now" {
+    let strategy = r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 1, "minMinDistance": 25}, "subdivisionDistribution": {"LI": {"LI-07": 1}}"#
+    let made = make_map(r#"$strategy, "output": {"panoVerificationStrategy": "Newest", "locationTags": ["SubdivisionCode", "YearMonth", "Subdivision", "Elevation"], "globalHeadingExpression": "Heading + 1",
+        "countryPanoVerificationPanning": {"LI": {"defaultPanning": "AwayFromDrivingDirection"}}}"#.replace("$$strategy", strategy), .None)?
+    assert made.locations == r#"[{"lat":47.1,"lng":9.5,"heading":270,"extra":{"tags":["LI-07","2023-07","Oberland","456"]},"panoId":"A"}]"#
+    assert made.console.contains("Looking 1 locations up at Google.\n") && !made.console.contains("Left out")
+    let made = make_map(r#"$strategy, "output": {"panoVerificationStrategy": "Newest", "panoVerificationExpression": "year gt 2023"}"#.replace("$$strategy", strategy), .None)?
+    assert made.locations == "[]"
+    assert made.console.contains("Left out: 1 by panoVerificationExpression\n")
+}
+
+test "what's wrong with a map is said" {
+    let strategy = r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 6, "minMinDistance": 25}"#
+    assert refusal("oops").contains("isn't valid JSON") && refusal("oops").contains("on line 2.")
+    assert refusal("$strategy, \"globalLocationFilter\": \"Yaer gt 2000\"").contains("Yaer")
+    assert refusal("$strategy, \"proximityFilter\": {\"radius\": 5, \"locationsPath\": \"/none.csv\"}").contains("/none.csv")
+    assert refusal("$strategy, \"subdivisionInclusions\": {\"LI\": [\"LI-02\"]}").contains("The server has no data for LI-02.")
+    let missing = provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs, std.sys.Poll.Test, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        try { run("/none.json", Options { data: "/data" })?; "" } catch {
+            Stopped { message } => message
+            _ => "something else"
+        }
+    }
+    assert missing == "File /none.json does not exist."
+}

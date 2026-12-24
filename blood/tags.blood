@@ -1,0 +1,160 @@
+/// Tags that say something about a location, for GeoGuessr's map editor.
+namespace vali.tags
+
+/// A kind of tag that a map can ask for.
+priv enum Tag {
+    Country
+    Subdivision
+    /// The subdivision's name, known if the location was looked up.
+    SubdivisionName
+    County
+    Surface
+    YearMonth
+    Season
+    /// Every type of road that the location is on.
+    Roads
+    Ways
+    PanoramaCount
+    /// The bare number.
+    Number(vali.table.Field)
+    /// The property's name and the number.
+    Named(vali.table.Field)
+    /// Like `Named`, and there even if the number is missing.
+    NamedOrNull(vali.table.Field)
+    /// The property's name and Yes or No.
+    Flag(vali.table.Field)
+    /// The property's name and the range of `size` numbers that the number is in.
+    Range { field: vali.table.Field, size: i64, unit: str }
+}
+
+/// The tags to put on every location, in order.
+pub struct Tags {
+    wanted: Vec<Tag> = []
+}
+
+/// Properties whose number can be a tag: `Year` alone or in ranges, as in `Year-5`. A name comes
+/// before the ones it starts with.
+const NUMBERS: [vali.table.Field; 22] = [
+    .DrivingDirectionAngle, .Heading, .Buildings200, .Buildings100, .Buildings25, .Buildings10, .Roads200, .Roads100, .Roads50, .Roads25, .Roads10, .Roads0, .Tunnels200, .Tunnels10, .ClosestCoast, .ClosestLake, .ClosestRiver, .ClosestRailway, .HighwayTypeCount, .Year, .Month, .ResolutionHeight
+]
+
+/// Reads what a map asks for. What isn't a kind of tag is left out.
+pub fn read(names: Vec<str>) -> Tags {
+    let t = Tags {}
+    for name in names {
+        if read_one(name) is .Some(tag) { t.wanted.push(tag) }
+    }
+    t
+}
+
+/// What's known about a location that was looked up at Google.
+const FROM_GOOGLE: [vali.table.Field; 9] = [.Year, .Month, .Heading, .DrivingDirectionAngle, .ArrowCount, .Elevation, .DescriptionLength, .IsScout, .ResolutionHeight]
+
+/// Those of the names that aren't tags, or that Google can't tell for a location.
+pub fn not_from_google(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names {
+        let fits = match read_one(name) {
+            .Some(.Country) | .Some(.SubdivisionName) | .Some(.YearMonth) | .Some(.Season) | .Some(.PanoramaCount) => true
+            .Some(.Number(field)) | .Some(.Named(field)) | .Some(.NamedOrNull(field)) | .Some(.Flag(field)) | .Some(.Range { field, .. }) => FROM_GOOGLE.any({ known => known == field })
+            _ => false
+        }
+        if !fits { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn read_one(name: str) -> Option<Tag> {
+    match name {
+        "CountryCode" => return .Some(.Country)
+        "SubdivisionCode" => return .Some(.Subdivision)
+        "Subdivision" => return .Some(.SubdivisionName)
+        "County" => return .Some(.County)
+        "Surface" => return .Some(.Surface)
+        "Year" => return .Some(.Number(.Year))
+        "Month" => return .Some(.Number(.Month))
+        "YearMonth" => return .Some(.YearMonth)
+        "Elevation" => return .Some(.Number(.Elevation))
+        "ArrowCount" => return .Some(.Named(.ArrowCount))
+        "DescriptionLength" => return .Some(.NamedOrNull(.DescriptionLength))
+        "IsScout" => return .Some(.Flag(.IsScout))
+        "IsResidential" => return .Some(.Flag(.IsResidential))
+        "PanoramaCount" => return .Some(.PanoramaCount)
+        "Season" => return .Some(.Season)
+        "HighwayType" => return .Some(.Roads)
+        "WayId" => return .Some(.Ways)
+        _ => ()
+    }
+    // Vali's guide has a dash in it, as the others do.
+    if name.starts_with("Elevation") { return range(.Elevation, name.replace("Elevation", "").replace("-", ""), "m") }
+    for field in NUMBERS {
+        let property = field.name()
+        if name.starts_with(property) {
+            if !name.contains("-") { return .Some(.Named(field)) }
+            return range(field, name.replace("$property-", ""), "")
+        }
+    }
+    .None
+}
+
+priv fn range(field: vali.table.Field, size: str, unit: str) -> Option<Tag> {
+    match vali.text.parse_int(size) {
+        .Some(0) | .None => .None
+        .Some(n) => .Some(.Range { field, size: n.to_i64(), unit: unit.clone() })
+    }
+}
+
+/// A location's tags.
+pub fn Tags.of(t: Tags, l: vali.table.Location) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in t.wanted {
+        match tag {
+            .Country => out.push(l.country.clone())
+            .Subdivision => out.push(l.subdivision.clone())
+            .SubdivisionName => out.push(l.subdivision_name.clone())
+            .County => out.push(l.county.clone())
+            .Surface => out.push(l.surface.clone())
+            .YearMonth => {
+                let month = l.number(.Month)
+                out.push("${l.number(.Year)}-${if month < 10 { "0" } else { "" }}$month")
+            }
+            .Season => out.push(season(l.country, l.number(.Month)))
+            .Roads => {
+                for i in 0..vali.expr.ROADS.len() {
+                    if l.number(.HighwayType) >> i.to_i32() & 1 == 1 { out.push(vali.expr.ROADS[i].clone()) }
+                }
+            }
+            .Ways => out.push("WayId-${l.ways}")
+            .PanoramaCount => out.push("PanoramaCount-${l.panoramas}")
+            .Number(field) => if number(l, field) is .Some(n) { out.push("$n") }
+            .Named(field) => if number(l, field) is .Some(n) { out.push("${field.name()}-$n") }
+            .NamedOrNull(field) => out.push(if number(l, field) is .Some(n) { "${field.name()}-$n" } else { "${field.name()}-null" })
+            .Flag(field) => out.push("${field.name()}-${if l.number(field) != 0 { "Yes" } else { "No" }}")
+            .Range { field, size, unit } => if number(l, field) is .Some(n) {
+                let low = n / size * size
+                let high = (n / size + 1) * size - 1
+                out.push("${field.name()}[${vali.text.pad_left("$low", 4)}-${vali.text.pad_left("$high", 4)}]$unit")
+            }
+        }
+    }
+    out.push(l.tag.clone())
+    out.retain { tag => tag != "" }
+    out
+}
+
+/// A property's number, if it isn't missing.
+priv fn number(l: vali.table.Location, field: vali.table.Field) -> Option<i64> {
+    let n = l.number(field)
+    if n == vali.table.NONE { .None } else { .Some(n.to_i64()) }
+}
+
+priv fn season(country: str, month: i32) -> str {
+    if month < 1 || month > 12 { return "" }
+    let north = month % 12 / 3
+    match if vali.data.is_southern(country) { (north + 2) % 4 } else { north } {
+        0 => "Winter"
+        1 => "Spring"
+        2 => "Summer"
+        _ => "Autumn"
+    }
+}

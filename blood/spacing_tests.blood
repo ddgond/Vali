@@ -1,0 +1,49 @@
+namespace vali.spacing
+
+/// What's left of a list, or why nothing is.
+priv fn left(name: str, content: str, distance: i64) -> str {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        try {
+            std.sys.Fs.write(name, std.bytes.of_str(content))?
+            run(Options { file: name.clone(), distance, output: .Some("/out.json"), deterministic: true })?
+            std.sys.Fs.read_text("/out.json")?
+        } catch {
+            Failed { message } => message
+            _ => "something else"
+        }
+    }
+}
+
+test "locations keep everything they have, and their order" {
+    let list = r#"[
+        {"lat": 47.0, "lng": 9.5, "heading": 12.50, "extra": {"tags": ["a \" b", "é"]}, "panoId": "x"},
+        {"lat": 47.0001, "lng": 9.5},
+        {"lat": null, "lng": 9.5},
+        {"LAT": 48, "Lng": 9.5, "own": [1, 2]}
+    ]"#
+    assert left("/list.json", list, 100) == r#"[{"lat":47.0,"lng":9.5,"heading":12.50,"extra":{"tags":["a \" b","é"]},"panoId":"x"},{"LAT":48,"Lng":9.5,"own":[1,2]}]"#
+    assert left("/map.json", "{\"name\": \"x\", \"customCoordinates\": $list}", 10).contains("47.0001")
+}
+
+test "a list can be CSV" {
+    assert left("/list.csv", "47.0,9.5\n47.0001,9.5\n48.5,9.25\n", 100) == r#"[{"lat":47,"lng":9.5,"heading":0},{"lat":48.5,"lng":9.25,"heading":0}]"#
+}
+
+test "problems are explained" {
+    assert left("/list.json", "[{\"lat\": 1", 100).starts_with("/list.json can't be used. Expected ")
+    assert left("/list.json", "[]", 0) == "The distance must be from 1 to 20,037,508 metres."
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.write("/a.json", std.bytes.of_str("[]"))?
+        run(Options { file: "/a.json", distance: 5 })?
+        let message = try { run(Options { file: "/a.json", distance: 5 })? } catch { Failed { message } => message }
+        assert message == "/a-locations.json already exists. Add --overwrite to replace it."
+        assert run(Options { file: "/a.json", distance: 5, overwrite: true })? == "Kept 0 of 0 locations. Saved to /a-locations.json"
+    }
+}
+
+test "the new list goes where it's asked to" {
+    assert output_path("/maps/my.map.json", .None) == "/maps/my.map-locations.json"
+    assert output_path("list", .None) == "list-locations.json"
+    assert output_path("/maps/a.json", .Some("b")) == "/maps/b.json"
+    assert output_path("/maps/a.json", .Some("sub/b.json")) == "sub/b.json"
+}

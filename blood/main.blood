@@ -1,0 +1,235 @@
+/// Vali makes GeoGuessr maps from a database of Street View locations.
+namespace vali
+
+const VERSION: str = "3.2.1"
+
+@derive(cli.Command)
+@cli.Command(name: "vali", about: "Makes GeoGuessr maps from a database of Street View locations.")
+enum Command {
+    @cli.Command(help: "Download the data for countries, or what's new since the last time")
+    Download {
+        @cli.Command(help: "Country codes, continents or * for all, with commas between", value_name: "CODES")
+        country: Option<str>,
+        @cli.Command(help: "Download everything again")
+        full: bool,
+        @cli.Command(help: "Download everything again that there are updates for")
+        updates: bool,
+    },
+    @cli.Command(help: "Make a map from a map definition")
+    Generate {
+        @cli.Command(help: "The map definition", value_name: "PATH")
+        file: str,
+    },
+    @cli.Command(help: "Make a map by looking for panoramas at Google")
+    LiveGenerate {
+        @cli.Command(help: "The definition of what to look for", value_name: "PATH")
+        file: str,
+    },
+    @cli.Command(help: "Show how much of a map each country gets")
+    Countries {
+        @cli.Command(positional: true, help: "Country codes, continents or * for all, with commas between")
+        countries: str,
+        @cli.Command(help: "The map to take the numbers from, such as acw or aiw", value_name: "MAP")
+        distribution: Option<str>,
+        @cli.Command(help: "Show a table instead of JSON")
+        text: bool,
+    },
+    @cli.Command(help: "Show how much of a country each of its regions gets")
+    Subdivisions {
+        @cli.Command(help: "Country codes or a continent", value_name: "CODES")
+        country: str,
+        @cli.Command(help: "Show a table instead of JSON")
+        text: bool,
+        @cli.Command(hidden: true, help: "Work out the shares from the data, for data/subdivisions.blood")
+        code: bool,
+    },
+    @cli.Command(help: "Count the locations in the data by one of their properties")
+    Report {
+        @cli.Command(help: "Country codes or a continent", value_name: "CODES")
+        country: str,
+        @cli.Command(help: "SubdivisionCode, County, Year, Month, YearMonth or Surface", value_name: "PROPERTY")
+        prop: str,
+        @cli.Command(long: "byCountry", help: "Count by country instead of by region")
+        by_country: bool,
+    },
+    @cli.Command(help: "Make a map definition to start from")
+    CreateFile,
+    @cli.Command(help: "Keep only those locations of a map or list that are far enough apart")
+    DistributeFromFile {
+        @cli.Command(help: "The map or list: JSON, or CSV with a latitude and a longitude on each line", value_name: "PATH")
+        file: str,
+        @cli.Command(help: "How far apart locations must be", value_name: "METRES")
+        distance: i64,
+        @cli.Command(help: "Replace the new list if there is one")
+        overwrite: bool,
+        @cli.Command(long: "outputPath", help: "Where the new list goes", value_name: "PATH")
+        output_path: Option<str>,
+    },
+    @cli.Command(help: "Keep the downloaded data in this folder")
+    SetDownloadFolder {
+        @cli.Command(positional: true, help: "A folder that exists")
+        directory: str,
+    },
+    @cli.Command(help: "Keep the downloaded data where it is by default")
+    UnsetDownloadFolder,
+    @cli.Command(help: "Work on this many countries or regions at once, to use less memory")
+    SetParallelism {
+        @cli.Command(positional: true, help: "1 to 100")
+        parallelism: i64,
+    },
+    @cli.Command(help: "Work on as many countries or regions at once as there are processors")
+    UnsetParallelism,
+    @cli.Command(help: "Show the settings")
+    ApplicationSettings,
+}
+
+/// Why a command can't be done.
+@derive(Eq, Show)
+priv struct Failed {
+    message: str
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default().with_max_conns_per_host(vali.google.MOST_AT_ONCE)) } {
+        cli.run_as<Command>("vali", VERSION) { command =>
+            try { run(command)? } catch {
+                Failed { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    1
+                }
+            }
+        }
+    }
+}
+
+priv fn run(command: Command) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    match command {
+        .Download { country, full, updates } => {
+            let codes = expand(country ?? countries_to_download()?)?
+            let data = vali.settings.data_folder(settings()?)
+            try { vali.download.run(data, codes, full, updates)? } catch { vali.download.Failed { message } => fail Failed { message } }
+        }
+        .Generate { file } => return generate(file)?
+        .LiveGenerate { file } => {
+            let seed: Option<u64> = if is_deterministic() { .Some(0) } else { try std.rand.below(std.u64.MAX) }
+            let options = vali.live.Options { data: vali.settings.data_folder(settings()?), seed: seed ?? 0 }
+            try { vali.live.run(file, options)? } catch { vali.live.Stopped { message } => fail Failed { message } }
+        }
+        .Countries { countries, distribution, text } => {
+            show(try { vali.listing.countries(countries, distribution ?? "", text)? } catch { vali.listing.Unknown { message } => fail Failed { message } })
+        }
+        .Subdivisions { country, code: true, .. } => {
+            let countries = expand(country)?
+            let data = vali.settings.data_folder(settings()?)
+            get_data(countries, data)?
+            for c in countries { show(try { vali.listing.shares(c, data)? } catch { vali.listing.Unknown { message } => fail Failed { message } }) }
+        }
+        .Subdivisions { country, text, .. } => {
+            show(try { vali.listing.subdivisions(country, text)? } catch { vali.listing.Unknown { message } => fail Failed { message } })
+        }
+        .Report { country, prop, by_country } => {
+            let data = vali.settings.data_folder(settings()?)
+            let countries = expand(country)?
+            get_data(countries, data)?
+            let files = vali.tally.files(countries, data)
+            show(try { vali.tally.report(files, prop, by_country)? } catch { vali.tally.Failed { message } => fail Failed { message } })
+        }
+        .CreateFile => {
+            let path = try { vali.starter.create()? } catch { vali.starter.Failed { message } => fail Failed { message } }
+            show("Created $path\n")
+        }
+        .DistributeFromFile { file, distance, overwrite, output_path } => {
+            let options = vali.spacing.Options { file: file.clone(), distance, output: output_path.clone(), overwrite, deterministic: is_deterministic() }
+            let text = try { vali.spacing.run(options)? } catch { vali.spacing.Failed { message } => fail Failed { message } }
+            show("$text\n")
+        }
+        .SetDownloadFolder { directory } => {
+            let found: Option<std.sys.Stat> = try std.sys.Fs.stat(directory)
+            if found is .None { fail Failed { message: "Folder $directory does not exist." } }
+            let settings = settings()?
+            settings.folder = .Some(try { std.sys.Fs.resolve(directory)? } catch { std.sys.IoError { .. } => directory.clone() })
+            keep(settings)?
+        }
+        .UnsetDownloadFolder => {
+            let settings = settings()?
+            settings.folder = .None
+            keep(settings)?
+        }
+        .SetParallelism { parallelism } => {
+            if parallelism < 1 || parallelism > 100 { fail Failed { message: "The parallelism must be from 1 to 100." } }
+            let settings = settings()?
+            settings.parallelism = .Some(parallelism.to_i32())
+            keep(settings)?
+        }
+        .UnsetParallelism => {
+            let settings = settings()?
+            settings.parallelism = .None
+            keep(settings)?
+        }
+        .ApplicationSettings => {
+            show("${settings()?.json()}\n")
+            if std.sys.Env.var_non_empty(vali.settings.FOLDER_VARIABLE) is .Some(folder) {
+                show("The environment says otherwise: ${vali.settings.FOLDER_VARIABLE} is $folder\n")
+            }
+        }
+    }
+    0
+}
+
+/// Downloads the data of these countries if it isn't there.
+priv fn get_data(countries: Vec<str>, data: str) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let subdivisions = vali.data.subdivisions()
+    for code in countries {
+        try { vali.download.ensure(data, code, vali.store.regions(subdivisions, code))? } catch { vali.download.Failed { message } => fail Failed { message } }
+    }
+}
+
+/// The countries that these codes and groups stand for.
+priv fn expand(names: str) -> Vec<str> fails { Failed } {
+    let subdivisions = vali.data.subdivisions()
+    let codes = [code.clone() for code in vali.defaults.expand_countries([names.clone()], vali.data.map_weights("")) if subdivisions.contains(code)]
+    if codes.is_empty() { fail Failed { message: "There's no country $names. Use two-letter codes such as US, or europe, africa, asia, oceania, southamerica or northamerica." } }
+    codes
+}
+
+/// Asks for them. Everything is tens of gigabytes, so nothing stands for that without being asked.
+priv fn countries_to_download() -> str needs { std.sys.Stdio } fails { Failed } {
+    let input = vali.ask.Input {}
+    try { input.ask("What do you want to download? Give two-letter country codes or continents (europe, africa, asia, oceania, southamerica, northamerica) with commas between, or * for everything", "")? } catch {
+        vali.ask.Silence {} => fail Failed { message: "Say what to download, such as: vali download --country US" }
+    }
+}
+
+/// Whether everything should come out the same each time.
+priv fn is_deterministic() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("VALI_DETERMINISTIC") == .Some("1") }
+
+priv fn show(text: str) needs { std.sys.Stdio } {
+    // Nobody is reading it if this fails.
+    std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn settings() -> vali.settings.Settings needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    try { vali.settings.read()? } catch { vali.settings.Invalid { message } => fail Failed { message } }
+}
+
+priv fn keep(settings: vali.settings.Settings) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
+    try { vali.settings.write(settings)? } catch { std.sys.IoError { .. } => fail Failed { message: "${vali.settings.path()} can't be written." } }
+}
+
+priv fn generate(file: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Failed } {
+    let seed: Option<u64> = try std.rand.below(std.u64.MAX)
+    let settings = settings()?
+    let options = vali.generate.Options {
+        data: vali.settings.data_folder(settings)
+        deterministic: is_deterministic()
+        seed: seed ?? 0
+        parallelism: settings.parallelism
+    }
+    try {
+        vali.generate.run(file, options)?
+    } catch {
+        vali.generate.Stopped { message } => fail Failed { message }
+        e => fail Failed { message: "$e" }
+    }
+    0
+}

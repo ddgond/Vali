@@ -1,0 +1,193 @@
+/// Making a map from a definition file.
+namespace vali.generate
+
+/// Why there's no map.
+@derive(Eq, Show)
+pub struct Stopped {
+    pub message: str
+}
+
+pub struct Options {
+    /// The folder with a folder of data files for every country. What's missing there is downloaded.
+    pub data: str
+    pub deterministic: bool = false
+    pub seed: u64 = 0
+    /// How many regions to work on at once, unless there are fewer processors.
+    pub parallelism: Option<i32> = .None
+}
+
+/// Reads a definition, makes its map and writes that next to it.
+pub fn run(path: str, options: Options) needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { Stopped, std.sys.IoError } {
+    let map = read_definition(path)?
+    let files = try { vali.files.load(map)? } catch { vali.files.Invalid { message } => fail Stopped { message } }
+    let w = vali.regions.World { map, files, subdivisions: vali.data.subdivisions(), deterministic: options.deterministic, seed: options.seed }
+    let goals: Map<str, i32> = Map.new()
+    let regions: Vec<vali.regions.Region> = []
+    for country in w.map.country_codes {
+        let goal = country_goal(w.map, country)
+        goals.insert(country.clone(), goal)
+        regions.append_move(regions_of(w, country, goal, options.data)?)
+    }
+    let regions = largest_first(regions)?
+
+    let (regions, parts) = make_all(w, regions, (options.parallelism ?? std.i32.MAX).to_u64())?
+    if parts.is_empty() { fail Stopped { message: "No locations were generated for this map." } }
+
+    let rng = std.rand.seeded(std.rand.splitmix_word(w.seed, regions.len()))
+    if w.map.output.is_verified() {
+        try { vali.verify.run(w.map.output, mut parts, mut rng)? } catch {
+            vali.verify.Invalid { message } => fail Stopped { message }
+            vali.google.Unreachable { message } => fail Stopped { message }
+        }
+    }
+    let written = vali.output.assemble(parts, goals, w.deterministic, mut rng)
+    let stem = if path.ends_with(".json") { path[..path.len() - 5].clone() } else { path.clone() }
+    let count = vali.text.thousands(written.count.to_i64())
+    std.sys.Fs.write_atomic("$stem-locations.json", written.locations)?
+    if written.countries is .Some(list) { std.sys.Fs.write_atomic("$stem-country-distribution.txt", list)? }
+    std.sys.Fs.write_atomic("$stem-subdivision-distribution.txt", written.subdivisions)?
+    std.sys.Stdio.write_out("${vali.text.pad_left(count, 6)} locations saved to $stem-locations.json\n")?
+    std.sys.Stdio.write_out(vali.report.summary(outcomes(regions, parts), w.subdivisions))?
+}
+
+priv fn read_definition(path: str) -> vali.definition.Definition needs { std.sys.Fs } fails { Stopped } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Stopped { message: "File $path does not exist." } }
+    try {
+        let d = vali.defaults.apply(vali.definition.read(vali.json.parse(bytes)?)?)
+        vali.validate.check(d)?
+        d
+    } catch {
+        std.json.Bad { at, expected, .. } => fail Stopped { message: "$path isn't valid JSON: expected $expected on line ${vali.json.line_of(bytes, at)}." }
+        vali.json.Invalid { message } => fail Stopped { message }
+        vali.validate.Refused { message } => fail Stopped { message }
+    }
+}
+
+/// A country's share of the map's locations.
+priv fn country_goal(d: vali.definition.Definition, country: str) -> i32 {
+    let total: i64 = 0
+    for weight in d.country_distribution.values_view() { total += weight.to_i64() }
+    let share: Option<i32> = try vali.decimal.ratio(d.strategy.goal.to_i64(), (d.country_distribution.get(country) ?? 0).to_i64(), total)
+    share ?? 0
+}
+
+/// The work for a country: a region for each of its subdivisions, or one if the country has to be
+/// looked at as a whole.
+priv fn regions_of(w: vali.regions.World, country: str, goal: i32, data: str) -> Vec<vali.regions.Region> needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let available = vali.store.regions(w.subdivisions, country)
+    let codes = available.clone()
+    if w.map.subdivision_inclusions.get_view(country) is .Some(included) {
+        codes = included.to_owned()
+    } else if w.map.subdivision_exclusions.get_view(country) is .Some(excluded) {
+        codes = [code.clone() for code in available if !excluded.contains(code)]
+    }
+    for code in codes {
+        if !available.contains(code) { fail Stopped { message: "There's no data for $code, so it can't be in subdivisionInclusions." } }
+    }
+    try { vali.download.ensure(data, country, codes)? } catch { vali.download.Failed { message } => fail Stopped { message } }
+    let files = [vali.store.file(data, country, code) for code in codes]
+    let s = w.map.strategy.clone()
+    let fixed_count = s.key == "FixedCountByMaxMinDistance" || s.key == "FixedCountByCoverageDensity"
+    if !fixed_count || s.single_countries.contains(country) {
+        return [vali.regions.Region { country: country.clone(), files, subdivisions: codes, goal }]
+    }
+    let out: Vec<vali.regions.Region> = []
+    for i in 0..codes.len() {
+        out.push(vali.regions.Region { country: country.clone(), subdivision: codes[i].clone(), files: [files[i].clone()], subdivisions: codes.clone(), goal })
+    }
+    out
+}
+
+/// Starting with the most work keeps all threads busy until the end.
+priv fn largest_first(move regions: Vec<vali.regions.Region>) -> Vec<vali.regions.Region> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sized: Vec<(u64, vali.regions.Region)> = []
+    for r in move regions {
+        let size: u64 = 0
+        for path in r.files { size += std.sys.Fs.stat(path)?.len }
+        sized.push((size, r))
+    }
+    sized.sort_by { a, b => b.0.cmp(a.0) }
+    let out: Vec<vali.regions.Region> = []
+    for (_, r) in move sized { out.push(r) }
+    out
+}
+
+/// Makes the parts of the map that the regions are for. If someone wants to stop, those that are
+/// done by then are all there is. Returns the regions that were done, and what they gave.
+priv fn make_all(w: vali.regions.World, regions: Vec<vali.regions.Region>, most_at_once: u64) -> (Vec<vali.regions.Region>, Vec<vali.output.Part>) needs { std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { Stopped } {
+    let watch = vali.stop.watch()
+    let at_once = std.num.min(std.num.min(std.tasks.Tasks.width(), most_at_once), regions.len())
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let workers: Vec<u64> = Vec.from_fn(at_once) { i => i }
+    let results = std.tasks.par_map_dynamic(workers, 1) { _ =>
+        let own: Vec<(u64, Result<vali.output.Part, vali.regions.Failed>)> = []
+        while !watch.should_stop() {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= regions.len() { break }
+            // While the regions before it are worked on, the disk can get this one's data.
+            if i + at_once < regions.len() { vali.table.fetch(regions[i + at_once].files[0]) }
+            let result: Result<vali.output.Part, vali.regions.Failed> = try make(w, regions[i], i)
+            own.push((i, result))
+            vali.print.progress("${done.fetch_add(1, .Relaxed) + 1} of ${regions.len()} regions")
+            watch.remind()
+        }
+        own
+    }
+    vali.print.progress("")
+    let made: Vec<(u64, vali.output.Part)> = []
+    for own in move results {
+        for (i, result) in move own {
+            match move result {
+                .Ok(part) => made.push((i, part))
+                .Err(e) => fail Stopped { message: e.message }
+            }
+        }
+    }
+    made.sort_by { a, b => a.0.cmp(b.0) }
+    let finished = [regions[i].clone() for (i, _) in made]
+    let parts: Vec<vali.output.Part> = []
+    let count: i64 = 0
+    for (_, part) in move made {
+        for g in part.groups { count += g.count.to_i64() }
+        parts.push(part)
+    }
+    if watch.should_stop() { vali.print.say("Stopped early, so the map only has the ${vali.text.thousands(count)} locations from ${parts.len()} of ${regions.len()} regions.\n") }
+    (finished, parts)
+}
+
+/// Does all the work for a region, and says so.
+priv fn make(w: vali.regions.World, r: vali.regions.Region, number: u64) -> vali.output.Part needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { vali.regions.Failed } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(w.seed, number))
+    let groups = vali.regions.choose(w, r, mut rng)?
+    let part = try { vali.output.prepare(w.map.output, r.files, groups)? } catch { _ => fail vali.regions.Failed { message: "The data for ${r.country} can't be read." } }
+    let text = ""
+    if r.subdivision == "" {
+        let (produced, goal): (i64, i64) = (0, 0)
+        for g in part.groups {
+            produced += g.count.to_i64()
+            goal += g.goal.to_i64()
+        }
+        text = vali.report.line(r.country, produced, goal)
+    } else {
+        for g in part.groups { text = vali.report.line(r.subdivision, g.count.to_i64(), g.goal.to_i64()) }
+    }
+    // A terminal shows how many are done instead.
+    if !std.sys.Stdio.is_tty(1) { vali.print.say("$text\n") }
+    part
+}
+
+priv fn outcomes(regions: Vec<vali.regions.Region>, parts: Vec<vali.output.Part>) -> Vec<vali.report.Outcome> {
+    let out: Vec<vali.report.Outcome> = []
+    for i in 0..parts.len() {
+        for g in parts[i].groups {
+            out.push(vali.report.Outcome {
+                country: regions[i].country.clone()
+                subdivision: if regions[i].subdivision == "" { g.subdivision.clone() } else { regions[i].subdivision.clone() }
+                produced: g.count.to_i64()
+                goal: g.goal.to_i64()
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,166 @@
+/// Grids of values over the map, such as how built-up each square kilometre is.
+///
+/// The file is compressed with gzip and little-endian: "VGRD", the version (1) as 4 bytes, a byte for the
+/// projection (0 for longitude and latitude in degrees, 1 for Mollweide on a sphere in metres), the
+/// sphere's radius as a float, the width and height as 4 bytes each, the left and top edge and a
+/// cell's width and height as floats, and the byte that stands for no data. Then come the rows from
+/// top to bottom, each a count of runs and then the runs: the column where one starts and its value.
+namespace vali.grid
+
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+@derive(Copy)
+priv struct Run {
+    start: i32
+    value: u8
+}
+
+pub struct Grid {
+    mollweide: bool = false
+    radius: f64 = 0.0
+    width: i32 = 0
+    height: i32 = 0
+    left: f64 = 0.0
+    top: f64 = 0.0
+    cell_width: f64 = 0.0
+    cell_height: f64 = 0.0
+    no_data: u8 = 0
+    runs: Vec<Run> = []
+    /// Where each row's runs begin.
+    rows: Vec<u64> = []
+    /// The projection's angles for `STEPS` + 1 latitudes from pole to pole.
+    angles: Vec<f64> = []
+}
+
+const STEPS: u64 = 4096
+
+pub fn read(compressed: [u8]) -> Grid fails { Invalid } {
+    let bytes = try { std.compress.gzip.decompress(compressed, 8589934592)? } catch {
+        _ => fail Invalid { message: "It isn't compressed with gzip." }
+    }
+    let b: [u8] = bytes.view_of()
+    let at: u64 = 0
+    if take(b, mut at, 4)? != b"VGRD" { fail Invalid { message: "It isn't a value grid: the VGRD header is missing." } }
+    let version = int(b, mut at)?
+    if version != 1 { fail Invalid { message: "It's a value grid of version $version, but only version 1 is supported." } }
+    let g = Grid {}
+    let projection = take(b, mut at, 1)?[0]
+    if projection > 1 { fail Invalid { message: "It uses the unknown projection $projection." } }
+    g.mollweide = projection == 1
+    g.radius = float(b, mut at)?
+    g.width = int(b, mut at)?
+    g.height = int(b, mut at)?
+    g.left = float(b, mut at)?
+    g.top = float(b, mut at)?
+    g.cell_width = float(b, mut at)?
+    g.cell_height = float(b, mut at)?
+    g.no_data = take(b, mut at, 1)?[0]
+    if g.width <= 0 || g.height <= 0 || !(g.cell_width > 0.0) || !(g.cell_height > 0.0) || (g.mollweide && !(g.radius > 0.0)) {
+        fail Invalid { message: "Its size makes no sense." }
+    }
+    for _ in 0..g.height {
+        g.rows.push(g.runs.len())
+        for _ in 0..int(b, mut at)? {
+            let start = int(b, mut at)?
+            g.runs.push(Run { start, value: take(b, mut at, 1)?[0] })
+        }
+    }
+    g.rows.push(g.runs.len())
+    if g.mollweide {
+        for i in 0..STEPS + 1 { g.angles.push(angle((i.to_f64() / STEPS.to_f64() - 0.5) * PI)) }
+    }
+    g
+}
+
+priv fn take(b: [u8], mut at: u64, len: u64) -> [u8] from { b } fails { Invalid } {
+    if at + len > b.len() { fail Invalid { message: "It ends too early." } }
+    at += len
+    b[at - len..at]
+}
+
+priv fn int(b: [u8], mut at: u64) -> i32 fails { Invalid } {
+    let four = take(b, mut at, 4)?
+    let bits = four[0].to_u32() | (four[1].to_u32() << 8) | (four[2].to_u32() << 16) | (four[3].to_u32() << 24)
+    bits.to_i64().to_i32()
+}
+
+priv fn float(b: [u8], mut at: u64) -> f64 fails { Invalid } {
+    std.f64.from_bits(std.bytes.load_u64_le(take(b, mut at, 8)?, 0))
+}
+
+/// The value at a point, or NaN outside the grid or where there's no data.
+pub fn Grid.sample(g: Grid, lat: f64, lng: f64) -> f64 {
+    if !g.mollweide {
+        let (row, column) = g.cell(lng, lat)
+        return g.value(row, column)
+    }
+    if nearly_mollweide(g, lat, lng) is .Some((x, y)) {
+        let (row, column) = g.cell(x, y)
+        // The difference only matters right at the edge of a cell.
+        if inside(row, g.cell_height) && inside(column, g.cell_width) { return g.value(row, column) }
+    }
+    let (x, y) = mollweide(lat, lng, g.radius)
+    let (row, column) = g.cell(x, y)
+    g.value(row, column)
+}
+
+/// The row and the column of a point, whose decimals say where in the cell it is.
+priv fn Grid.cell(g: Grid, x: f64, y: f64) -> (f64, f64) { ((g.top - y) / g.cell_height, (x - g.left) / g.cell_width) }
+
+/// Whether a point is a millimetre or more from the edges of its cell.
+priv fn inside(at: f64, size: f64) -> bool {
+    let part = (at - at.floor()) * size
+    part > 0.001 && part < size - 0.001
+}
+
+priv fn Grid.value(g: Grid, row: f64, column: f64) -> f64 {
+    if !(row >= 0.0 && row < g.height.to_f64() && column >= 0.0 && column < g.width.to_f64()) { return std.f64.NAN }
+    let from = g.rows[row.to_u64()]
+    let to = g.rows[row.to_u64() + 1]
+    let wanted = column.to_i32()
+    let run = from + std.slice.partition_point(g.runs[from..to]) { r => r.start <= wanted }
+    if run == from { return std.f64.NAN }
+    let value = g.runs[run - 1].value
+    if value == g.no_data { std.f64.NAN } else { value.to_f64() }
+}
+
+const PI: f64 = 3.141592653589793
+const ROOT_2: f64 = 1.4142135623730951
+
+/// Projects a point.
+priv fn mollweide(lat: f64, lng: f64, radius: f64) -> (f64, f64) {
+    let theta = angle(lat * PI / 180.0);
+    (2.0 * ROOT_2 / PI * radius * (lng * PI / 180.0) * theta.cos(), ROOT_2 * radius * theta.sin())
+}
+
+/// The projection's angle t for a latitude: solves 2t + sin 2t = pi sin(latitude) with Newton's method.
+priv fn angle(phi: f64) -> f64 {
+    if (phi.abs() - PI / 2.0).abs() < 0.0000000001 { return (PI / 2.0).copysign(phi) }
+    let theta = phi
+    let target = PI * phi.sin()
+    for _ in 0..50 {
+        let change = (2.0 * theta + (2.0 * theta).sin() - target) / (2.0 + 2.0 * (2.0 * theta).cos())
+        theta -= change
+        if change.abs() < 0.000000000001 { break }
+    }
+    theta
+}
+
+/// Projects a point several times faster than `mollweide`, to within a tenth of a millimetre. Not
+/// near the poles, where the angle changes too fast.
+priv fn nearly_mollweide(g: Grid, lat: f64, lng: f64) -> Option<(f64, f64)> {
+    if !(lat.abs() < 85.0) { return .None }
+    let at = (lat / 180.0 + 0.5) * STEPS.to_f64()
+    let before = at.floor()
+    let (a, b) = (g.angles[before.to_u64()], g.angles[before.to_u64() + 1])
+    let theta = a + (b - a) * (at - before)
+    let (sin, cos) = (theta.sin(), theta.cos())
+    // One step of Newton's method. It's so small that a turn by it is as good as straight.
+    let change = (2.0 * theta + 2.0 * sin * cos - PI * (lat * PI / 180.0).sin()) / (4.0 * cos * cos)
+    let x = 2.0 * ROOT_2 / PI * g.radius * (lng * PI / 180.0) * (cos + change * sin)
+    let y = ROOT_2 * g.radius * (sin - change * cos)
+    .Some((x, y))
+}

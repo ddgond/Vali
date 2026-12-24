@@ -1,0 +1,366 @@
+namespace vali.expr
+
+/// One step of a compiled expression. Numbers named `a` and `b` are indexes of the steps that
+/// give its operands, and a `current` column is read from the current location's row.
+@derive(Copy)
+priv enum Op {
+    // These give a condition.
+    Bool { value: bool }
+    And { a: u32, b: u32 }
+    Or { a: u32, b: u32 }
+    /// Whether an int column is within `lo..=hi`, or isn't if `negate`.
+    Range { column: u32, current: bool, lo: i32, hi: i32, negate: bool }
+    /// The same for a column with decimals. Those that are missing aren't within any range.
+    RealRange { column: u32, current: bool, lo: f64, hi: f64, negate: bool }
+    /// Whether an int column has all of `flags`, or doesn't if `negate`.
+    Flags { column: u32, current: bool, flags: i32, negate: bool }
+    /// Whether every flag of the column `a` is in `b`, or isn't if `negate`.
+    Within { a: u32, a_current: bool, b: u32, b_current: bool, negate: bool }
+    CompareInts { sign: Sign, a: u32, b: u32 }
+    CompareReals { sign: Sign, a: u32, b: u32 }
+    CompareTexts { sign: Sign, a: u32, b: u32 }
+
+    // These give a whole number, or `MISSING`.
+    Int { value: i64 }
+    IntColumn { column: u32, current: bool }
+    IntMath { math: Math, a: u32, b: u32, wide: bool }
+    /// 1 or 0 for a condition.
+    Truth { a: u32 }
+
+    // These give a number with decimals, or NaN.
+    Real { value: f64 }
+    RealColumn { column: u32, current: bool }
+    RealMath { math: Math, a: u32, b: u32 }
+    ToReal { a: u32 }
+
+    // These give a text, or nothing. So do the steps that give a whole number if it's a text's id.
+    /// Two texts in a row. A missing one is left out.
+    Join { a: u32, b: u32 }
+    IntText { a: u32 }
+    RealText { a: u32 }
+    /// `True` or `False` for a condition.
+    FlagText { a: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum Sign { Eq, Neq, Lt, Lte, Gt, Gte }
+
+@derive(Copy, Eq)
+priv enum Math { Add, Subtract, Multiply, Divide, Modulo }
+
+/// The whole number that stands for a missing one.
+const MISSING: i64 = std.i64.MIN
+
+/// A compiled expression.
+pub struct Program {
+    priv ops: Vec<Op>
+    /// The conditions that must all hold, for a filter.
+    priv terms: Vec<u32>
+    priv root: u32
+}
+
+/// Whether the filter accepts every location.
+pub fn Program.is_always(p: Program) -> bool { p.terms.is_empty() }
+
+/// Whether the filter accepts a row. `current` is the row that `current:` properties are read from.
+pub fn Program.accepts(p: Program, t: vali.table.Table, row: u64, current: u64) -> bool {
+    for i in p.terms {
+        if !holds(p.ops, i, t, row, current) { return false }
+    }
+    true
+}
+
+/// How many rows are looked at together. That's much faster than one by one, since each step is
+/// only looked up once for all of them.
+const BLOCK: u64 = 1024
+
+/// Keeps the rows that the filter accepts. It mustn't have `current:` properties.
+pub fn Program.select(p: Program, t: vali.table.Table, mut rows: Vec<u32>) {
+    let good: Vec<bool> = Vec.filled(BLOCK, false)
+    for i in p.terms {
+        let kept: u64 = 0
+        let from: u64 = 0
+        while from < rows.len() {
+            let to = if rows.len() - from > BLOCK { from + BLOCK } else { rows.len() }
+            check(p.ops, i, t, rows[from..to], mut good[0..to - from])
+            for k in from..to {
+                rows[kept] = rows[k]
+                if good[k - from] { kept += 1 }
+            }
+            from = to
+        }
+        rows.truncate(kept)
+    }
+}
+
+/// Whether the filter accepts each of the rows. It mustn't have `current:` properties.
+pub fn Program.check(p: Program, t: vali.table.Table, rows: Vec<u32>) -> Vec<bool> {
+    let good: Vec<bool> = Vec.filled(rows.len(), true)
+    let from: u64 = 0
+    while from < rows.len() {
+        let to = if rows.len() - from > BLOCK { from + BLOCK } else { rows.len() }
+        settle(p.ops, p.terms, true, t, rows[from..to], mut good[from..to])
+        from = to
+    }
+    good
+}
+
+/// Whether a condition holds for each of the rows.
+priv fn check(ops: [Op], i: u32, t: vali.table.Table, rows: [u32], mut good: [bool]) {
+    match ops[i.to_u64()] {
+        .Range { column, lo, hi, negate, .. } => for k in 0..rows.len() {
+            let v = t.int(rows[k].to_u64(), column)
+            good[k] = (v >= lo && v <= hi) != negate
+        }
+        .RealRange { column, lo, hi, negate, .. } => for k in 0..rows.len() {
+            let v = t.real(rows[k].to_u64(), column)
+            good[k] = (v >= lo && v <= hi) != negate
+        }
+        .Flags { column, flags, negate, .. } => for k in 0..rows.len() {
+            let v = t.int(rows[k].to_u64(), column)
+            good[k] = ((v & flags) == flags) != negate
+        }
+        .And { .. } | .Or { .. } => {
+            let is_and = ops[i.to_u64()] is .And { .. }
+            let sides: Vec<u32> = []
+            joined(ops, i, is_and, mut sides)
+            settle(ops, sides, is_and, t, rows, mut good)
+        }
+        _ => for k in 0..rows.len() {
+            let row = rows[k].to_u64()
+            good[k] = holds(ops, i, t, row, row)
+        }
+    }
+}
+
+/// The conditions joined by `and`, or by `or`, at the top of this one.
+priv fn joined(ops: [Op], i: u32, is_and: bool, mut out: Vec<u32>) {
+    match ops[i.to_u64()] {
+        .And { a, b } if is_and => {
+            joined(ops, a, is_and, mut out)
+            joined(ops, b, is_and, mut out)
+        }
+        .Or { a, b } if !is_and => {
+            joined(ops, a, is_and, mut out)
+            joined(ops, b, is_and, mut out)
+        }
+        _ => out.push(i)
+    }
+}
+
+/// Goes through conditions joined by `and`, or by `or`, until one of them settles it for each row.
+priv fn settle(ops: [Op], sides: [u32], is_and: bool, t: vali.table.Table, rows: [u32], mut good: [bool]) {
+    // The rows that aren't settled yet, and where they are in `good`.
+    let open: Vec<u32> = rows.to_vec()
+    let places: Vec<u32> = Vec.from_fn(rows.len()) { k => k.to_u32() }
+    let one: Vec<bool> = Vec.filled(rows.len(), false)
+    for side in sides {
+        check(ops, side, t, open, mut one[0..open.len()])
+        let left: u64 = 0
+        for k in 0..open.len() {
+            good[places[k].to_u64()] = one[k]
+            open[left] = open[k]
+            places[left] = places[k]
+            if one[k] == is_and { left += 1 }
+        }
+        if left == 0 { return }
+        open.truncate(left)
+        places.truncate(left)
+    }
+}
+
+/// Keeps the rows that `wanted` accepts, in order.
+@inline
+pub fn keep(mut rows: Vec<u32>, wanted: |u64| -> bool) {
+    let kept: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        rows[kept] = row
+        if wanted(row.to_u64()) { kept += 1 }
+    }
+    rows.truncate(kept)
+}
+
+/// The whole number that the expression gives for a row, or 0 if something in it is missing.
+pub fn Program.number(p: Program, t: vali.table.Table, row: u64) -> i32 {
+    let v = whole(p.ops, p.root, t, row, row)
+    if v == MISSING { 0 } else { v.to_i32() }
+}
+
+/// The filter's conditions as two filters: those about the location alone, and those that compare
+/// it with the current one. Both must hold for the whole filter to.
+pub fn Program.split(p: Program) -> (Program, Program) {
+    let alone: Vec<u32> = []
+    let compared: Vec<u32> = []
+    for i in p.terms {
+        if uses_current(p.ops, i) { compared.push(i) } else { alone.push(i) }
+    }
+    (Program { ops: p.ops.clone(), terms: alone, root: p.root }, Program { ops: p.ops.clone(), terms: compared, root: p.root })
+}
+
+priv fn uses_current(ops: Vec<Op>, i: u32) -> bool {
+    match ops[i.to_u64()] {
+        .Range { current, .. } | .RealRange { current, .. } | .Flags { current, .. } | .IntColumn { current, .. } | .RealColumn { current, .. } => current
+        .Within { a_current, b_current, .. } => a_current || b_current
+        .And { a, b } | .Or { a, b } => uses_current(ops, a) || uses_current(ops, b)
+        .CompareInts { a, b, .. } | .CompareReals { a, b, .. } | .CompareTexts { a, b, .. } | .Join { a, b } => uses_current(ops, a) || uses_current(ops, b)
+        .IntMath { a, b, .. } | .RealMath { a, b, .. } => uses_current(ops, a) || uses_current(ops, b)
+        .Truth { a } | .ToReal { a } | .IntText { a } | .RealText { a } | .FlagText { a } => uses_current(ops, a)
+        .Bool { .. } | .Int { .. } | .Real { .. } => false
+    }
+}
+
+/// Whether a condition holds.
+priv fn holds(ops: [Op], i: u32, t: vali.table.Table, row: u64, current: u64) -> bool {
+    match ops[i.to_u64()] {
+        .Bool { value } => value
+        .And { a, b } => holds(ops, a, t, row, current) && holds(ops, b, t, row, current)
+        .Or { a, b } => holds(ops, a, t, row, current) || holds(ops, b, t, row, current)
+        .Range { column, current: from_current, lo, hi, negate } => {
+            let v = t.int(if from_current { current } else { row }, column);
+            (v >= lo && v <= hi) != negate
+        }
+        .RealRange { column, current: from_current, lo, hi, negate } => {
+            let v = t.real(if from_current { current } else { row }, column);
+            (v >= lo && v <= hi) != negate
+        }
+        .Flags { column, current: from_current, flags, negate } => {
+            let v = t.int(if from_current { current } else { row }, column);
+            ((v & flags) == flags) != negate
+        }
+        .Within { a, a_current, b, b_current, negate } => {
+            let x = t.int(if a_current { current } else { row }, a)
+            let y = t.int(if b_current { current } else { row }, b);
+            ((x & y) == x) != negate
+        }
+        .CompareInts { sign, a, b } => {
+            let x = whole(ops, a, t, row, current)
+            let y = whole(ops, b, t, row, current)
+            match sign {
+                .Eq => x == y
+                .Neq => x != y
+                _ if x == MISSING || y == MISSING => false
+                .Lt => x < y
+                .Lte => x <= y
+                .Gt => x > y
+                .Gte => x >= y
+            }
+        }
+        .CompareReals { sign, a, b } => {
+            let x = real(ops, a, t, row, current)
+            let y = real(ops, b, t, row, current)
+            match sign {
+                .Eq => x == y
+                .Neq => x != y
+                .Lt => x < y
+                .Lte => x <= y
+                .Gt => x > y
+                .Gte => x >= y
+            }
+        }
+        .CompareTexts { sign, a, b } => {
+            let x = text(ops, a, t, row, current)
+            let y = text(ops, b, t, row, current)
+            match sign {
+                .Eq => x == y
+                .Neq => x != y
+                .Lt => compare_texts(x, y) == .Less
+                .Lte => compare_texts(x, y) != .Greater
+                .Gt => compare_texts(x, y) == .Greater
+                .Gte => compare_texts(x, y) != .Less
+            }
+        }
+        _ => false
+    }
+}
+
+/// The order of two texts. A missing one comes before all others.
+priv fn compare_texts(a: Option<str>, b: Option<str>) -> std.Ordering {
+    match (a, b) {
+        (.Some(x), .Some(y)) => vali.text.compare(x, y)
+        (.Some(_), .None) => .Greater
+        (.None, .Some(_)) => .Less
+        (.None, .None) => .Equal
+    }
+}
+
+/// The value of a step that gives a text, unless it's missing.
+priv fn text(ops: [Op], i: u32, t: vali.table.Table, row: u64, current: u64) -> Option<str> {
+    match ops[i.to_u64()] {
+        .Join { a, b } => .Some("${text(ops, a, t, row, current) ?? ""}${text(ops, b, t, row, current) ?? ""}")
+        .IntText { a } => {
+            let v = whole(ops, a, t, row, current)
+            if v == MISSING { .None } else { .Some("$v") }
+        }
+        .RealText { a } => {
+            let v = real(ops, a, t, row, current)
+            if v.is_nan() { return .None }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            vali.text.push_double(mut out, v)
+            .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+        .FlagText { a } => .Some(if holds(ops, a, t, row, current) { "True" } else { "False" })
+        _ => {
+            let id = whole(ops, i, t, row, current)
+            if id == MISSING { .None } else { .Some(t.texts.text(id.to_i32()).to_owned()) }
+        }
+    }
+}
+
+/// The value of a step that gives a whole number.
+@overflow(wrap)
+priv fn whole(ops: [Op], i: u32, t: vali.table.Table, row: u64, current: u64) -> i64 {
+    match ops[i.to_u64()] {
+        .Int { value } => value
+        .IntColumn { column, current: from_current } => {
+            let v = t.int(if from_current { current } else { row }, column)
+            if v == vali.table.NONE { MISSING } else { v.to_i64() }
+        }
+        .IntMath { math, a, b, wide } => {
+            let x = whole(ops, a, t, row, current)
+            let y = whole(ops, b, t, row, current)
+            if x == MISSING || y == MISSING { return MISSING }
+            let v = match math {
+                .Add => x + y
+                .Subtract => x - y
+                .Multiply => x * y
+                .Divide => {
+                    // There's no answer, so nothing it's compared with matches.
+                    if y == 0 { return MISSING }
+                    if y == -1 { -x } else { x / y }
+                }
+                .Modulo => {
+                    if y == 0 { return MISSING }
+                    if y == -1 { 0 } else { x % y }
+                }
+            }
+            if wide { v } else { v.to_i32().to_i64() }
+        }
+        .Truth { a } => if holds(ops, a, t, row, current) { 1 } else { 0 }
+        _ => MISSING
+    }
+}
+
+/// The value of a step that gives a number with decimals.
+priv fn real(ops: [Op], i: u32, t: vali.table.Table, row: u64, current: u64) -> f64 {
+    match ops[i.to_u64()] {
+        .Real { value } => value
+        .RealColumn { column, current: from_current } => t.real(if from_current { current } else { row }, column)
+        .RealMath { math, a, b } => {
+            let x = real(ops, a, t, row, current)
+            let y = real(ops, b, t, row, current)
+            match math {
+                .Add => x + y
+                .Subtract => x - y
+                .Multiply => x * y
+                .Divide => x / y
+                .Modulo => x % y
+            }
+        }
+        .ToReal { a } => {
+            let v = whole(ops, a, t, row, current)
+            if v == MISSING { std.f64.NAN } else { v.to_f64() }
+        }
+        _ => std.f64.NAN
+    }
+}

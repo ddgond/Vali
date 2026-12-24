@@ -1,0 +1,257 @@
+namespace vali.google
+
+/// A panorama as Google describes it, with others at the same place as `id year month`.
+pub struct Sample {
+    pub id: str = "A"
+    pub lat: str = "47.1"
+    pub lng: str = "9.5"
+    pub height: str = "8192"
+    pub owner: str = "© 2023 Google"
+    pub described: str = "null,null,[[\"Vaduz\"],[\"Vaduz, Oberland\"]]"
+    pub country: str = "LI"
+    pub direction: str = "[90.4]"
+    pub elevation: str = "[455.5]"
+    pub year: i32 = 2023
+    pub month: i32 = 7
+    pub maker: str = "launch"
+    pub arrows: Vec<f64> = [89.129, 268.9]
+    pub others: Vec<(str, i32, i32)> = []
+}
+
+/// The part that both kinds of answers have.
+pub fn Sample.json(s: Sample) -> str {
+    let (near, dates) = ("[[2,\"${s.id}\"],null,[[null,null,47.11,9.51]]]", "")
+    for i in 0..s.others.len() {
+        let (id, year, month) = s.others[i].clone()
+        near.push(",[[2,\"$id\"],null,[[null,null,47.12,9.52]]]")
+        if i > 0 { dates.push(",") }
+        dates.push("[${i + 1},[$year,$month]]")
+    }
+    near.push(",[[2,\"next\"],null,[[null,null,47.13,9.53]]]")
+    let arrows: Vec<str> = []
+    for angle in s.arrows { arrows.push("[0,[null,null,null,$angle]]") }
+    let place = "[null,[[null,null,${s.lat},${s.lng}],${s.elevation},${s.direction},null,\"${s.country}\"],null,[[$near]],null,null,[${std.text.join(arrows, ",")}],null,[$dates]]"
+    let info = "[null,null,null,null,null,[null,null,\"${s.maker}\"],null,[${s.year},${s.month}]]"
+    "[[1],[2,\"${s.id}\"],[2,2,[${s.height},16384]],[${s.described}],[[[[\"${s.owner}\"]]]],[$place],$info]"
+}
+
+/// The answer to a search that finds it.
+pub fn found(s: Sample) -> str { "[[0],${s.json()}]" }
+
+/// The answer to a question about it.
+pub fn details(s: Sample) -> str { "[[0],[${s.json()}]]" }
+
+priv fn wish(strategy: Strategy) -> Options { Options { radius: 50, strategy, avoids_bad_cam: true } }
+
+/// Looks one place up, where every other panorama has the details of the one in `shots` with its id.
+priv fn look(s: Sample, shots: Vec<Sample>, move o: Options) -> Find {
+    let f = Find { lat: 47.0, lng: 9.0 }
+    let rng = std.rand.seeded(1)
+    let first = found(s)
+    hear(mut f, first, mut o, mut rng)
+    for _ in 0..10 {
+        let i = match f.next {
+            .Chosen(i) | .Other(i) => i
+            _ => break
+        }
+        let answer = r#"[[5,"generic","There is none."]]"#
+        for shot in shots {
+            if shot.id == f.dated[i].id { answer = details(shot) }
+        }
+        hear(mut f, answer, mut o, mut rng)
+    }
+    f
+}
+
+/// Goes on after an answer like `look_up` does.
+priv fn hear(mut f: Find, answer: str, mut o: Options, mut rng: std.rand.Rng) {
+    let trouble: Option<str> = learn(mut f, answer, mut o, mut rng) ?? .Some("")
+    if trouble is .Some(_) { stumble(mut f) }
+}
+
+priv fn facing(direction: Direction) -> Options {
+    Options { radius: 50, panning: [("LI", Panning { usual: direction })] }
+}
+
+/// The panorama that a strategy ends up with.
+priv fn picked(s: Sample, strategy: Strategy) -> str {
+    let shots = [Sample { id: id.clone(), year, month } for (id, year, month) in s.others]
+    let f = look(s, shots, wish(strategy))
+    if f.verdict == .Valid { f.pano.id } else { f.verdict.name() }
+}
+
+test "a panorama is read with all that's known about it" {
+    let f = look(Sample {}, [], facing(.Forward))
+    assert f.verdict == .Valid
+    let p = f.pano.clone()
+    assert (p.id, p.country, p.subdivision) == ("A", "LI", "Oberland")
+    assert p.lat == 47.1 && p.lng == 9.5 && p.heading == 89.13
+    assert (p.year, p.month, p.driving_direction, p.arrows) == (2023, 7, 90, 2)
+    // Halves go to the even number, as in .NET.
+    assert (p.elevation, p.height, p.count, p.description_length) == (456, 8192, 1, 5)
+    assert !p.is_scout
+    assert look(Sample { maker: "scout" }, [], wish(.Newest)).pano.is_scout
+}
+
+test "the way to face follows the road" {
+    assert look(Sample {}, [], facing(.Backward)).pano.heading == 268.9
+    // The arrow to the side doesn't count, although it's the closest to the car's way.
+    let crossing = Sample { arrows: [91.0, 5.0, 186.0], direction: "[92]" }
+    assert look(crossing, [], facing(.Forward)).pano.heading == 5.0
+    assert look(crossing, [], facing(.Backward)).pano.heading == 186.0
+    assert look(Sample { arrows: [], direction: "[33]" }, [], facing(.Backward)).pano.heading == 33.0
+    let rainy = Panning { usual: .Forward, cases: [(vali.panos.Condition.read("month gte 6 and year eq 2023")?, .Backward)] }
+    let o = Options { radius: 50, panning: [("LI", rainy)] }
+    assert look(Sample {}, [], o.clone()).pano.heading == 268.9
+    assert look(Sample { month: 5 }, [], o).pano.heading == 89.13
+    // Without a wish, it's one of the two.
+    let either = look(crossing, [], wish(.Newest)).pano.heading
+    assert either == 5.0 || either == 186.0
+}
+
+test "strategies choose among the dates" {
+    let s = Sample { others: [("B", 2025, 3), ("C", 2012, 9), ("D", 2023, 9)] }
+    assert picked(s, .Newest) == "B"
+    assert picked(s, .SecondNewest) == "D"
+    assert picked(s, .Oldest) == "C"
+    assert picked(s, .SecondOldest) == "A"
+    for seed in 0..20u64 {
+        let rng = std.rand.seeded(seed)
+        let dated = look(s, [], wish(.Newest)).dated
+        assert (choose(dated, "LI", wish(.RandomNotNewest), mut rng) ?? 9) != 0
+        assert (choose(dated, "LI", wish(.RandomAvoidOldest), mut rng) ?? 9) < 3
+        let o = Options { radius: 50, strategy: .YearMonthPeriod, from: 2023 * 12 + 6, to: 2023 * 12 + 8 }
+        let i = choose(dated, "LI", o, mut rng) ?? 9
+        assert i == 1 || i == 2
+    }
+    assert picked(Sample {}, .SecondNewest) == "NoImages"
+    assert picked(Sample {}, .RandomNotNewest) == "NoImages"
+    assert picked(Sample {}, .RandomAvoidNewest) == "A"
+    // In 2008 it can still be the first camera in Australia.
+    let early = Sample { country: "AU", others: [("B", 2008, 1), ("C", 2009, 1)] }
+    assert picked(early, .Oldest) == "C"
+}
+
+test "another panorama's details replace the first one's" {
+    let s = Sample { others: [("B", 2025, 3)] }
+    let f = look(s, [Sample { id: "B", year: 2025, month: 3, arrows: [10.0, 190.0], direction: "[188.5]", lat: "1", elevation: "[\"NaN\"]", height: "6656" }], facing(.Forward))
+    let p = f.pano.clone()
+    assert (p.id, p.year, p.month, p.driving_direction) == ("B", 2025, 3, 188)
+    assert p.heading == 190.0
+    assert (p.elevation, p.height, p.count) == (-1, 6656, 2)
+    // The place stays the same.
+    assert p.lat == 47.1
+}
+
+test "unofficial panoramas give way to Google's own" {
+    let s = Sample { owner: "© Someone", year: 2024, others: [("B", 2020, 1), ("C", 2019, 1)] }
+    let theirs = Sample { id: "B", owner: "© 2020 Someone Else" }
+    let own = Sample { id: "C", owner: "Picture: © 2019 Google", year: 2019 }
+    assert look(s, [theirs.clone(), own.clone()], wish(.Newest)).pano.id == "C"
+    let none = look(s, [theirs], wish(.Newest))
+    assert none.verdict == .Unofficial
+    // With other strategies, nobody else is asked.
+    let s = Sample { owner: "© Someone", year: 2010, others: [("B", 2020, 1)] }
+    assert look(s, [own], wish(.Oldest)).verdict == .Unofficial
+}
+
+test "bad cameras are avoided where there are others" {
+    let s = Sample { height: "6656", others: [("B", 2015, 1)] }
+    let good = Sample { id: "B", year: 2015, month: 1 }
+    assert look(s, [good.clone()], wish(.Newest)).pano.id == "B"
+    assert look(s, [good.clone()], Options { radius: 50 }).pano.id == "A"
+    let india = Sample { height: "6656", country: "IN", others: [("B", 2015, 1)] }
+    assert look(india, [good], wish(.Newest)).pano.id == "A"
+    // It's still better than nothing.
+    let alone = look(Sample { height: "6656" }, [], wish(.Newest))
+    assert (alone.verdict == .Valid, alone.pano.id) == (true, "A")
+}
+
+test "what can't be used is turned down" {
+    assert look(Sample { height: "1664" }, [], wish(.Newest)).verdict == .Gen1
+    let nameless = Sample { described: "null" }
+    assert look(nameless, [], wish(.Newest)).verdict == .Valid
+    assert look(nameless, [], Options { radius: 50, needs_description: true }).verdict == .MissingDescription
+    assert look(Sample { direction: "[]" }, [], wish(.Newest)).verdict == .NoImages
+    assert look(Sample { year: 1999 }, [], wish(.Newest)).verdict == .NoImages
+    for (answer, verdict) in [
+        (r#"[[5,"generic","Search returned no images."]]"#, Verdict.NoImages)
+        (r#"[15,"Unrecoverable data loss or corruption."]"#, .NoImages)
+        (r#"[13,"Internal error encountered."]"#, .Error)
+        ("[]", .Error)
+        ("null", .Error)
+        ("<html>", .Error)
+        ("[[0],[1,2,3]]", .Error)
+    ] {
+        let f = Find { lat: 0.0, lng: 0.0 }
+        let o = wish(.Newest)
+        let rng = std.rand.seeded(1)
+        hear(mut f, answer, mut o, mut rng)
+        assert (f.next, f.verdict) == (.Nothing, verdict)
+    }
+}
+
+test "links lead to other places" {
+    let o = Options { radius: 50, links: true }
+    let f = look(Sample { others: [("B", 2020, 1)] }, [], o)
+    assert f.pano.links.len() == 1
+    assert f.pano.links[0].id == "next" && f.pano.links[0].lat == 47.13
+    assert look(Sample {}, [], wish(.Newest)).pano.links.is_empty()
+}
+
+const SEARCH: str = "/$$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService/SingleImageSearch"
+
+/// The message if Google counts as unreachable, or else the verdicts.
+priv fn outcome(count: u64, mut o: Options) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    let places = [Place { lat: 47.0, lng: 9.0 } for _ in 0..count]
+    let rng = std.rand.seeded(1)
+    try {
+        let results = look_up(places, mut o, mut rng) { _ => true }?
+        std.text.join([r.0.name() for r in results], ", ")
+    } catch { Unreachable { message } => message }
+}
+
+test "it's noticed when Google doesn't answer" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        // Nothing gets through from the start, however few places there are.
+        http.ClientStubCtrl.on_post(SEARCH, 503, "<html>")
+        assert outcome(1, mut wish(.Newest)) == "Google doesn't answer: it answered with status 503."
+        assert http.ClientStubCtrl.request_count() == 3
+        // It's the same if there's a proper answer that always says no.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(SEARCH, 200, r#"[[7,"generic","The caller does not have permission"]]"#)
+        assert outcome(250, mut wish(.Newest)) == "Google doesn't answer: The caller does not have permission"
+        // Once Google has answered, a few places that don't work are only that.
+        let o = Options { patience: PATIENCE, ..wish(.Newest) }
+        assert outcome(2, mut o) == "Error, Error" && o.patience == PATIENCE - 2
+        // It adds up from one call to the next.
+        for _ in 0..48 { assert outcome(2, mut o) == "Error, Error" }
+        assert outcome(2, mut o) == "Google doesn't answer: The caller does not have permission"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post(SEARCH, 200, r#"[[5,"generic","Search returned no images."]]"#)
+        assert outcome(1, mut o) == "NoImages" && o.patience == PATIENCE
+    }
+}
+
+test "places are looked up over the network" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        let path = "/$$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService"
+        http.ClientStubCtrl.on_post("$path/SingleImageSearch", 200, found(Sample { year: 2010, others: [("B", 2020, 1)] }))
+        http.ClientStubCtrl.on_post("$path/GetMetadata", 200, details(Sample { id: "B" }))
+        let places = [Place { lat: 47.0, lng: i.to_f64() } for i in 0..10u64]
+        let done: Vec<u64> = []
+        let o = Options { radius: 50, parallel: 2 }
+        let rng = std.rand.seeded(1)
+        let results = look_up(places, mut o, mut rng) { n =>
+            done.push(n)
+            true
+        }?
+        assert results.len() == 10
+        for r in results { assert r.0 == .Valid && r.1.id == "B" }
+        assert http.ClientStubCtrl.request_count() == 20
+        assert done[done.len() - 1] == 10
+        let first = http.ClientStubCtrl.requests()[0].clone()
+        assert first.url == "https://maps.googleapis.com$path/SingleImageSearch"
+        assert first.body is .Text { .. }
+    }
+}

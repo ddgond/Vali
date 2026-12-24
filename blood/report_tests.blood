@@ -1,0 +1,31 @@
+namespace vali.report
+
+test "a region's line" {
+    assert line("LI-07", 2, 5) == "[done] LI-07         2/5      -3 (-60%)"
+    assert line("LI-01", 1, 1) == "[done] LI-01         1/1      100%"
+    assert line("LI", 2, -1) == "[done] LI             2"
+    // Up to two missing locations or 5% aren't worth a word.
+    assert line("AT-9", 2, 4) == "[done] AT-9          2/4      50%"
+    assert line("AT-9", 9600, 10000) == "[done] AT-9      9,600/10,000 96%"
+}
+
+test "the summary starts with what's missing most" {
+    let outcomes: Vec<Outcome> = [
+        Outcome { country: "AT", subdivision: "AT-1", produced: 90, goal: 100 }
+        Outcome { country: "AT", subdivision: "AT-9", produced: 100, goal: 100 }
+        Outcome { country: "LI", subdivision: "LI-01", produced: 1, goal: 10 }
+        Outcome { country: "LI", subdivision: "LI-07", produced: 0, goal: 50 }
+        Outcome { country: "MT", subdivision: "", produced: 5, goal: -1 }
+    ]
+    assert summary(outcomes, vali.data.subdivisions()) == """
+        Regions short of goal (≥5% and ≥3 below target):
+          LI       1 / 60     -59 (-98%)
+            LI-07        0 / 50    -50 (-100%)  Schaan
+            LI-01        1 / 10    -9 (-90%)  Balzers
+          AT     190 / 200    -10 (-5%)
+            AT-1        90 / 100   -10 (-10%)  Burgenland
+
+        """
+    outcomes.truncate(0)
+    assert summary(outcomes, vali.data.subdivisions()) == "All regions met their goal (within 5%).\n"
+}

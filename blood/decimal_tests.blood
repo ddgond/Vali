@@ -1,0 +1,26 @@
+namespace vali.decimal
+
+test "ratio rounds half to even" {
+    assert ratio(1, 1, 2)? == 0
+    assert ratio(3, 1, 2)? == 2
+    assert ratio(5, 1, 2)? == 2
+    assert ratio(100000, 200, 11000)? == 1818
+    assert ratio(-3, 1, 2)? == -2
+}
+
+test "share divides before it multiplies" {
+    assert share(1, 4, 10)? == 2
+    assert share(3, 4, 10)? == 8
+    assert share(1, 3, 3)? == 1
+    assert share(5061, 114187, 100000)? == 4432
+    assert share(0, 5, 10)? == 0
+    // 1/6 rounds up in its 28th decimal, so three of them land just over the tie.
+    assert share(1, 6, 3)? == 1
+    // 5/6 rounds down there, so nine of them land just under it.
+    assert share(5, 6, 9)? == 7
+}
+
+test "dividing by nothing fails" {
+    assert (try share(1, 0, 5)).is_err()
+    assert (try ratio(1, 1, 0)).is_err()
+}

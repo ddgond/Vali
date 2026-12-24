@@ -1,0 +1,70 @@
+namespace vali.live
+
+/// Areas to look in, instead of along roads.
+pub struct Areas {
+    areas: Vec<vali.area.Area> = []
+    /// The bounds of every polygon, and how much ground these and the ones before them cover.
+    bounds: Vec<vali.area.Bounds> = []
+    sums: Vec<f64> = []
+}
+
+pub fn Areas.is_empty(a: Areas) -> bool { a.areas.is_empty() }
+
+priv fn read_areas(paths: Vec<str>) -> Areas needs { std.sys.Fs } fails { Stopped } {
+    let out = Areas {}
+    for path in paths {
+        let area = try { vali.area.read(std.sys.Fs.read(path)?)? } catch {
+            std.sys.IoError { .. } => fail Stopped { message: "File $path does not exist." }
+            vali.area.Invalid { message } => fail Stopped { message: "$path can't be used. $message" }
+        }
+        if area.bounds.is_empty() { fail Stopped { message: "$path has no polygons, so there's no area to look in." } }
+        out.bounds.append_copy(area.bounds)
+        out.areas.push(area)
+    }
+    let sum = 0.0
+    for b in out.bounds {
+        sum += (sine(b.north) - sine(b.south)) * (b.east - b.west)
+        out.sums.push(sum)
+    }
+    out
+}
+
+priv fn sine(degrees: f64) -> f64 { std.f64.sin(degrees * std.f64.PI / 180.0) }
+
+/// Whether a point is in one of the areas. Without any, everything is.
+pub fn Areas.cover(a: Areas, lat: f64, lng: f64) -> bool { a.areas.is_empty() || a.areas.any({ area => area.covers(lng, lat) }) }
+
+/// Random places in the areas, with no part of the ground likelier than another. If the areas are
+/// so small that places in them are hard to come by, there are fewer than `count`.
+pub fn Areas.pick(a: Areas, count: u64, mut rng: std.rand.Rng) -> Vec<vali.google.Place> {
+    let out: Vec<vali.google.Place> = []
+    let total = a.sums[a.sums.len() - 1]
+    for _ in 0..count * 1000 {
+        if out.len() == count { break }
+        let at = rng.unit() * total
+        // The first polygon whose sum is above that.
+        let (low, high) = (0u64, a.sums.len() - 1)
+        while low < high {
+            let middle = (low + high) / 2
+            if a.sums[middle] > at { high = middle } else { low = middle + 1 }
+        }
+        let b = a.bounds[low]
+        let (lat, lng) = vali.geo.random_between(b.south, b.north, b.west, b.east, mut rng)
+        if a.cover(lat, lng) { out.push(vali.google.Place { lat, lng }) }
+    }
+    out
+}
+
+/// Random places near different points along roads: each is somewhere in the box that its point is
+/// in. `order` has the positions of all points, in any order.
+priv fn near_roads(roads: vali.distribute.Points, mut order: Vec<u32>, count: u64, precision: i32, mut rng: std.rand.Rng) -> Vec<vali.google.Place> {
+    let boxes = vali.geo.Cells.of_length((10 - precision).to_u64())
+    let out: Vec<vali.google.Place> = []
+    for i in 0..std.num.min(count, order.len()) {
+        order.swap(i, i + rng.below(order.len() - i))
+        let point = order[i].to_u64()
+        let (lat, lng) = boxes.random_near(roads.lat[point], roads.lng[point], mut rng)
+        out.push(vali.google.Place { lat, lng })
+    }
+    out
+}

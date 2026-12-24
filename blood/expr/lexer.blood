@@ -1,0 +1,195 @@
+/// Filter expressions such as `Year gte 2020 and (Surface eq 'gravel' or ClosestCoast lt 500)`.
+namespace vali.expr
+
+/// An expression that can't be used. The message shows it and points at the problem.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Open
+    Close
+    OpenList
+    CloseList
+    Comma
+    Text
+    Whole
+    Decimal
+    Bool
+    Null
+    Property
+    /// `external:key`
+    External
+    /// `current:Property`, the location whose neighbours are being looked at.
+    Current
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    In
+    And
+    Or
+    Plus
+    Minus
+    Times
+    Divide
+    Modulo
+    End
+}
+
+priv struct Token {
+    kind: Kind
+    /// What was written, without the quotes of a text or the prefix of a property.
+    text: str
+    at: u64
+    len: u64
+}
+
+/// Splits an expression into tokens. The last one is always an `End`.
+priv fn tokenize(source: str) -> Vec<Token> fails { Invalid } {
+    let chars: Vec<u32> = []
+    for c: u32 in source.chars() { chars.push(c) }
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if is_space(c) {
+            i += 1
+        } else if c == '\'' {
+            tokens.push(read_text(source, chars, mut i)?)
+        } else if is_digit(c) || (c == '.' && digit_at(chars, i + 1)) {
+            tokens.push(read_number(chars, mut i))
+        } else if c == '-' && (digit_at(chars, i + 1) || (i + 1 < chars.len() && chars[i + 1] == '.')) && sign_can_follow(tokens) {
+            tokens.push(read_number(chars, mut i))
+        } else if is_letter(c) {
+            tokens.push(read_word(chars, mut i))
+        } else if symbol(c) is .Some(kind) {
+            tokens.push(Token { kind, text: slice(chars, i, i + 1), at: i, len: 1 })
+            i += 1
+        } else {
+            fail problem(source, i, 1, "Unexpected character '${slice(chars, i, i + 1)}'.")
+        }
+    }
+    tokens.push(Token { kind: .End, text: "", at: chars.len(), len: 0 })
+    tokens
+}
+
+priv fn symbol(c: u32) -> Option<Kind> {
+    match c {
+        '(' => .Some(.Open)
+        ')' => .Some(.Close)
+        '[' => .Some(.OpenList)
+        ']' => .Some(.CloseList)
+        ',' => .Some(.Comma)
+        '+' => .Some(.Plus)
+        '-' => .Some(.Minus)
+        '*' => .Some(.Times)
+        '/' => .Some(.Divide)
+        _ => .None
+    }
+}
+
+/// Whether a minus here belongs to the number after it instead of subtracting.
+priv fn sign_can_follow(tokens: Vec<Token>) -> bool {
+    if tokens.is_empty() { return true }
+    match tokens[tokens.len() - 1].kind {
+        .Open | .OpenList | .Comma | .Eq | .Neq | .Lt | .Lte | .Gt | .Gte | .And | .Or => true
+        .Plus | .Minus | .Times | .Divide | .Modulo => true
+        _ => false
+    }
+}
+
+priv fn read_text(source: str, chars: [u32], mut i: u64) -> Token fails { Invalid } {
+    let start = i
+    let text: str = ""
+    i += 1
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+            text.push_scalar('\'')
+            i += 2
+        } else if chars[i] == '\'' {
+            i += 1
+            return Token { kind: .Text, text, at: start, len: i - start }
+        } else {
+            text.push_scalar(chars[i])
+            i += 1
+        }
+    }
+    fail problem(source, start, chars.len() - start, "Unterminated string starting at position $start.")
+}
+
+priv fn read_number(chars: [u32], mut i: u64) -> Token {
+    let start = i
+    let kind: Kind = .Whole
+    if chars[i] == '-' { i += 1 }
+    while i < chars.len() {
+        if chars[i] == '.' && kind == .Whole && digit_at(chars, i + 1) {
+            kind = .Decimal
+        } else if !is_digit(chars[i]) {
+            break
+        }
+        i += 1
+    }
+    Token { kind, text: slice(chars, start, i), at: start, len: i - start }
+}
+
+priv fn read_word(chars: [u32], mut i: u64) -> Token {
+    let start = i
+    while i < chars.len() && (is_letter(chars[i]) || is_digit(chars[i]) || chars[i] == ':') { i += 1 }
+    let word = slice(chars, start, i)
+    let len = i - start
+    let kind: Kind = match std.text.lower(word) {
+        "eq" => .Eq
+        "neq" => .Neq
+        "lt" => .Lt
+        "lte" => .Lte
+        "gt" => .Gt
+        "gte" => .Gte
+        "and" => .And
+        "or" => .Or
+        "modulo" => .Modulo
+        "in" => .In
+        "true" | "false" => .Bool
+        "null" => .Null
+        _ => .Property
+    }
+    if kind == .Property && word.starts_with("external:") {
+        return Token { kind: .External, text: slice(chars, start + 9, i), at: start, len }
+    }
+    if kind == .Property && word.starts_with("current:") {
+        return Token { kind: .Current, text: slice(chars, start + 8, i), at: start, len }
+    }
+    Token { kind, text: move word, at: start, len }
+}
+
+priv fn is_space(c: u32) -> bool { c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || c == 0x3000 }
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// Letters of any alphabet are fine: a name nobody knows gets a better message than a character.
+priv fn is_letter(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c > 0xA0
+}
+
+priv fn digit_at(chars: [u32], i: u64) -> bool { i < chars.len() && is_digit(chars[i]) }
+
+priv fn slice(chars: [u32], from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to { out.push_scalar(chars[i]) }
+    out
+}
+
+/// An error at a place in the expression.
+priv fn problem(source: str, at: u64, len: u64, detail: str) -> Invalid {
+    let total: u64 = 0
+    for _ in source.chars() { total += 1 }
+    let left = if total > at { total - at } else { 0 }
+    let width = if len < left { len } else { left }
+    let carets = std.text.repeat("^", if width == 0 { 1 } else { width })
+    let space = std.text.repeat(" ", at)
+    Invalid { message: "Error in expression at position $at:\n  $source\n  $space$carets\n$detail" }
+}

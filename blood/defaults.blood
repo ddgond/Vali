@@ -1,0 +1,171 @@
+/// Fills in what a definition leaves out, and spells out its shorthands: groups of countries become
+/// lists of codes, and named expressions the text they stand for.
+namespace vali.defaults
+
+/// Countries whose locations are only found again by pano id.
+const PANO_ID_COUNTRIES: [str; 5] = ["ML", "JE", "IM", "CW", "BT"]
+
+pub fn apply(move d: vali.definition.Definition) -> vali.definition.Definition {
+    let weights = vali.data.map_weights(d.strategy.weights_from_map)
+    let asked = d.country_codes.clone()
+    d.country_codes = expand_countries(asked, weights)
+    if d.country_distribution.is_empty() {
+        d.country_distribution = distribution(asked, d.country_codes, weights)
+    }
+    d.strategy.single_countries = expand_countries(d.strategy.single_countries, weights)
+
+    let pano_ids = expand_countries(d.output.pano_id_countries, weights)
+    for code in PANO_ID_COUNTRIES {
+        if !pano_ids.contains(code) { pano_ids.push(code.clone()) }
+    }
+    d.output.pano_id_countries = pano_ids
+
+    d.output.country_headings = by_country(d.output.country_headings)
+    d.output.panning = by_country(d.output.panning)
+    d.filters.countries = by_country(d.filters.countries)
+    d.preferences.countries = by_country(d.preferences.countries)
+
+    let names: Map<str, str> = Map.new()
+    d.named_expressions.for_each { name, text => names.insert(name.clone(), expand(d.named_expressions, text)) }
+    d.filters = d.filters.map { move filter => expand(names, filter) }
+    for n in mut d.neighbors { n.expression = expand(names, n.expression) }
+    d.preferences = d.preferences.map { move preferences =>
+        for p in mut preferences {
+            p.expression = expand(names, p.expression)
+            for n in mut p.neighbors { n.expression = expand(names, n.expression) }
+            combine_alike(mut p.geometry)
+        }
+        preferences
+    }
+    d.named_expressions = names
+
+    d.geometry = d.geometry.map { move filters =>
+        combine_alike(mut filters)
+        filters
+    }
+    if asked.len() == 1 { add_continent_borders(mut d.geometry.countries, asked[0]) }
+    d
+}
+
+/// Every filter in a list is combined the way the first one says, or by default all must hold.
+priv fn combine_alike(mut filters: Vec<vali.definition.GeometryFilter>) {
+    if filters.is_empty() { return }
+    let mode = if filters[0].combination == "" { "intersection" } else { filters[0].combination.clone() }
+    for f in mut filters { f.combination = mode.clone() }
+}
+
+/// The codes that a list of countries and groups of countries stands for. `weights` says which
+/// countries are in the world.
+pub fn expand_countries(names: Vec<str>, weights: Vec<vali.data.Weight>) -> Vec<str> {
+    let out: Vec<str> = []
+    for list in names {
+        for name in std.text.split_views(list, ",") {
+            if name == "" { continue }
+            for code in expand_country(std.text.trim_view(name), weights) {
+                if !out.contains(code) { out.push(code.clone()) }
+            }
+        }
+    }
+    out
+}
+
+priv fn expand_country(name: str, weights: Vec<vali.data.Weight>) -> Vec<str> {
+    if name == "*" || name == "world" { return codes(weights) }
+    if vali.data.continent_weights(name) is .Some(continent) { return codes(continent) }
+    if name == "lefthandtraffic" {
+        let world = codes(weights)
+        return [code.clone() for code in vali.data.left_hand_traffic() if world.contains(code)]
+    }
+    if name == "righthandtraffic" {
+        let world = codes(weights)
+        let left = vali.data.left_hand_traffic()
+        return [c.code.clone() for c in vali.data.countries() if world.contains(c.code) && !left.contains(c.code)]
+    }
+    [std.text.upper(name)]
+}
+
+/// The countries with a weight.
+priv fn codes(weights: Vec<vali.data.Weight>) -> Vec<str> {
+    [w.code.clone() for w in weights if w.weight > 0]
+}
+
+/// How many locations each of the countries gets, relative to the others.
+pub fn country_shares(names: Vec<str>, weights: Vec<vali.data.Weight>) -> Map<str, i32> {
+    distribution(names, expand_countries(names, weights), weights)
+}
+
+/// How many locations each country gets, relative to the others.
+priv fn distribution(asked: Vec<str>, codes: Vec<str>, weights: Vec<vali.data.Weight>) -> Map<str, i32> {
+    let out: Map<str, i32> = Map.new()
+    if asked.len() == 1 {
+        let whole = if asked[0] == "*" { Option.Some(weights.clone()) } else { vali.data.continent_weights(asked[0]) }
+        if whole is .Some(group) {
+            for w in group {
+                if w.weight > 0 && !out.contains(w.code) { out.insert(w.code.clone(), w.weight) }
+            }
+            return out
+        }
+    }
+    if codes.len() == 1 {
+        out.insert(codes[0].clone(), 10)
+        return out
+    }
+    for w in weights {
+        if codes.contains(w.code) && !out.contains(w.code) { out.insert(w.code.clone(), w.weight) }
+    }
+    out
+}
+
+/// Settings by country, with groups of countries spelled out. The first setting for a country counts.
+priv fn by_country<T: std.Clone>(settings: Map<str, T>) -> Map<str, T> {
+    let usual = vali.data.map_weights("")
+    let out: Map<str, T> = Map.new()
+    settings.for_each { names, setting =>
+        for code in expand_countries([names.clone()], usual) {
+            if !out.contains(code) { out.insert(code.clone(), setting.clone()) }
+        }
+    }
+    out
+}
+
+/// Replaces the names in an expression with what they stand for.
+priv fn expand(names: Map<str, str>, expression: str) -> str {
+    let out = expression.clone()
+    // A name can stand for something with names in it. One more round than there are names is enough
+    // for any chain of them, and ends if one stands for itself.
+    for _ in 0..names.len() + 1 {
+        let before = out.clone()
+        names.for_each { name, text => out = out.replace(name, "($text)") }
+        if out == before { break }
+    }
+    out
+}
+
+/// A map of one continent only takes its own part of the countries that lie on two.
+priv fn add_continent_borders(mut filters: Map<str, Vec<vali.definition.GeometryFilter>>, continent: str) {
+    match continent {
+        "europe" => {
+            add_border(mut filters, "TR", "include", vali.data.EUROPEAN_TURKEY)
+            add_border(mut filters, "RU", "include", vali.data.EUROPEAN_RUSSIA)
+            add_border(mut filters, "KZ", "include", vali.data.EUROPEAN_KAZAKHSTAN)
+            add_border(mut filters, "ES", "exclude", vali.data.AFRICAN_SPAIN)
+        }
+        "asia" => {
+            add_border(mut filters, "TR", "exclude", vali.data.EUROPEAN_TURKEY)
+            add_border(mut filters, "RU", "exclude", vali.data.EUROPEAN_RUSSIA)
+            add_border(mut filters, "KZ", "exclude", vali.data.EUROPEAN_KAZAKHSTAN)
+        }
+        "africa" => add_border(mut filters, "ES", "include", vali.data.AFRICAN_SPAIN)
+        "oceania" => add_border(mut filters, "US", "include", vali.data.HAWAII)
+        "northamerica" => add_border(mut filters, "US", "exclude", vali.data.HAWAII)
+        _ => ()
+    }
+}
+
+priv fn add_border(mut filters: Map<str, Vec<vali.definition.GeometryFilter>>, code: str, inclusion: str, geojson: str) {
+    filters.push_entry(code.clone(), vali.definition.GeometryFilter {
+        inclusion: inclusion.clone()
+        combination: "intersection"
+        built_in: geojson.clone()
+    })
+}

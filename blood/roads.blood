@@ -1,0 +1,110 @@
+/// Points along the roads of every country, for `live-generate` to look for panoramas near.
+namespace vali.roads
+
+/// Why there are no points.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+/// Has a folder with files of points for every country.
+priv fn folder(data: str) -> str { "$data/roads-v2" }
+
+/// The codes of the countries that there are points for.
+pub fn countries(data: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder(data))
+    let out = [e.name.clone() for e in entries ?? []]
+    out.sort_by { a, b => a.cmp(b) }
+    out
+}
+
+/// Downloads the points, unless they're there.
+pub fn ensure(data: str) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    if !countries(data).is_empty() { return }
+    vali.print.say("Downloading the points along roads.\n")
+    let bytes = try { vali.download.whole("roads-v2/roads.zip")? } catch { vali.download.Failed { message } => fail Failed { message } }
+    // Under another name, half of it can't be taken for all.
+    let part = "${folder(data)}.part"
+    unpack(bytes, part)?
+    let moved: Option<()> = try std.sys.Fs.rename(part, folder(data))
+    if moved is .None { fail Failed { message: "$part can't be renamed to ${folder(data)}." } }
+}
+
+priv fn unpack(bytes: [u8], folder: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let most: u64 = 8000000000
+    let options = zip.Options { max_entries: 1000000, max_archive_bytes: most, max_entry_bytes: most, max_inflated_bytes: most, max_inflate_bytes: most }
+    let archive = try { zip.Archive.from_bytes_with(bytes, options)? } catch { _ => fail damaged() }
+    let files: Vec<u64> = []
+    let made: Set<str> = Set.new()
+    for i in 0..archive.entries().len() {
+        let parts = archive.entries()[i].path.split("/")
+        // Names that would lead anywhere else are left alone, and folders have nothing in them.
+        if parts.len() != 2 || parts.any({ p => p == "" || p == "." || p == ".." || p.contains("\\") }) { continue }
+        files.push(i)
+        if !made.insert(parts[0].clone()) { continue }
+        try { std.sys.Fs.make_dir_all("$folder/${parts[0]}")? } catch { std.sys.IoError { .. } => fail unwritable(folder) }
+    }
+    if files.is_empty() { fail Failed { message: "The server's file has no points along roads." } }
+    let results = std.tasks.par_map_dynamic(files, 1) { i =>
+        let result: Result<(), Failed> = try unpack_one(archive, i, options, folder)
+        result
+    }
+    for result in results {
+        if result is .Err(e) { fail e.clone() }
+    }
+}
+
+priv fn unpack_one(archive: zip.Archive, i: u64, options: zip.Options, folder: str) needs { std.sys.Fs } fails { Failed } {
+    let bytes = try { archive.bytes_at(i, options)? } catch { _ => fail damaged() }
+    try { std.sys.Fs.write("$folder/${archive.entries()[i].path}", bytes)? } catch { std.sys.IoError { .. } => fail unwritable(folder) }
+}
+
+priv fn damaged() -> Failed {
+    Failed { message: "The points along roads can't be unpacked: the server's file is damaged." }
+}
+
+priv fn unwritable(folder: str) -> Failed {
+    Failed { message: "$folder can't be written. Choose another folder for the data with: vali set-download-folder" }
+}
+
+/// The points in a country.
+pub fn read(data: str, country: str) -> vali.distribute.Points needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let at = "${folder(data)}/$country"
+    let files = try { std.sys.Fs.list(at)? } catch { std.sys.IoError { .. } => fail Failed { message: "$at can't be read." } }
+    let parts = std.tasks.par_map_dynamic(files, 1) { entry =>
+        let result: Result<vali.distribute.Points, Failed> = try read_file("$at/${entry.name}")
+        result
+    }
+    let out = vali.distribute.Points {}
+    for part in move parts {
+        match move part {
+            .Ok(points) => {
+                out.lat.append_move(points.lat)
+                out.lng.append_move(points.lng)
+            }
+            .Err(e) => fail e
+        }
+    }
+    if out.len() == 0 { fail Failed { message: "$at has no points." } }
+    out
+}
+
+/// Reads lines of a latitude and a longitude. There can be millions.
+priv fn read_file(path: str) -> vali.distribute.Points needs { std.sys.Fs } fails { Failed } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Failed { message: "$path can't be read." } }
+    let out = vali.distribute.Points {}
+    let start: u64 = 0
+    while start < bytes.len() {
+        let line_end = bytes.view_of().find_byte(start, bytes.len(), '\n')
+        let end = if line_end > start && bytes[line_end - 1] == '\r' { line_end - 1 } else { line_end }
+        if end > start {
+            let comma = bytes.view_of().find_byte(start, end, ',')
+            let lat: Option<f64> = try std.num.parse_f64_bytes(bytes[start..comma])
+            let lng: Option<f64> = if comma < end { try std.num.parse_f64_bytes(bytes[comma + 1..end]) } else { .None }
+            if lat is .None || lng is .None { fail Failed { message: "$path can't be used. Line ${out.len() + 1} isn't a latitude and a longitude with a comma between." } }
+            out.push(lat ?? 0.0, lng ?? 0.0)
+        }
+        start = line_end + 1
+    }
+    out
+}

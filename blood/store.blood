@@ -1,0 +1,13 @@
+/// Where the data files are. Each region of a country has one.
+namespace vali.store
+
+/// The regions of a country that have data.
+pub fn regions(subdivisions: Map<str, Vec<vali.data.Subdivision>>, country: str) -> Vec<str> {
+    match subdivisions.get_view(country) {
+        .Some(all) => [s.code.clone() for s in all.view_of() if s.weight > 0]
+        .None => []
+    }
+}
+
+/// A region's file. `data` is the folder with a folder for every country.
+pub fn file(data: str, country: str, code: str) -> str { "$data/$country/$country+$code.bin" }

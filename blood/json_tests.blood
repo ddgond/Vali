@@ -1,0 +1,33 @@
+namespace vali.json
+
+priv fn relaxed(text: str) -> str {
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy(relax(bytes))
+}
+
+test "comments and trailing commas turn into spaces" {
+    assert relaxed("[1, 2, ]") == "[1, 2  ]"
+    assert relaxed("{\"a\": 1,} // done") == "{\"a\": 1 }        "
+    assert relaxed("[1 /* one, */, 2]") == "[1           , 2]"
+    assert relaxed("[1, // last\n]") == "[1         \n]"
+}
+
+test "strings keep their slashes and commas" {
+    let text = r#"{"url": "https://a.b//c", "x": "a,]\"/*"}"#
+    assert relaxed(text) == text
+}
+
+test "a comma with no value before it stays wrong" {
+    let bytes: [u8] = "[,]"
+    assert (try parse(bytes)).is_err()
+    let twice: [u8] = "[1,,]"
+    assert (try parse(twice)).is_err()
+}
+
+test "property names match in any case" {
+    let bytes: [u8] = r#"{"CountryCodes": 1, "countrycodes": 2}"#
+    let v = parse(bytes)?
+    let .Some(found) = property(v, "countryCodes") else { fail std.NotFound {} }
+    assert found.as_i64() is .Some(2)
+    assert property(v, "country") is .None
+}

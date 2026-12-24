@@ -1,0 +1,697 @@
+/// Locations as rows of numbers.
+///
+/// A Vali data file is a run of protobuf messages, one per location, about 180 bytes each. Reading
+/// one keeps what a map needs of it: where each location is, where its record starts, and the
+/// properties that the map's expressions mention.
+namespace vali.table
+
+/// A property that expressions can name, in the order suggestions are made.
+@derive(Copy, Eq, std.Enum)
+pub enum Field {
+    Surface
+    Buildings10
+    Buildings25
+    Buildings100
+    Buildings200
+    Roads0
+    Roads10
+    Roads25
+    Roads50
+    Roads100
+    Roads200
+    Tunnels10
+    Tunnels200
+    IsResidential
+    ClosestCoast
+    ClosestLake
+    ClosestRiver
+    ClosestRailway
+    HighwayType
+    HighwayTypeCount
+    WayId
+    Month
+    Year
+    Lat
+    Lng
+    Heading
+    DrivingDirectionAngle
+    ArrowCount
+    Elevation
+    DescriptionLength
+    IsScout
+    ResolutionHeight
+    CountryCode
+    SubdivisionCode
+    County
+}
+
+/// What values a property has.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A whole number, or `NONE` if it's one that can be missing.
+    Int
+    /// 0 or 1.
+    Bool
+    /// A number with decimals.
+    Real
+    /// The id of a text, or `NONE`.
+    Text
+    /// Road types as flags.
+    Roads
+}
+
+/// The parts of a location's record.
+@derive(Copy, Eq)
+priv enum Part { Google, Osm, Nominatim }
+
+/// Where a property comes from: a part of the record and the field number in it.
+@derive(Copy)
+priv struct Property {
+    kind: Kind
+    part: Part
+    number: u8
+    /// Whether it can be missing. Otherwise a missing number is 0 and a missing text is empty.
+    optional: bool = false
+}
+
+/// Every `Field`, in order. Names are apart from this, since reading a constant with text in it
+/// copies all of it.
+const PROPERTIES: [Property; 35] = [
+    Property { kind: .Text, part: .Osm, number: 13, optional: true }
+    Property { kind: .Int, part: .Osm, number: 1 }
+    Property { kind: .Int, part: .Osm, number: 2 }
+    Property { kind: .Int, part: .Osm, number: 3 }
+    Property { kind: .Int, part: .Osm, number: 4 }
+    Property { kind: .Int, part: .Osm, number: 14 }
+    Property { kind: .Int, part: .Osm, number: 5 }
+    Property { kind: .Int, part: .Osm, number: 6 }
+    Property { kind: .Int, part: .Osm, number: 7 }
+    Property { kind: .Int, part: .Osm, number: 8 }
+    Property { kind: .Int, part: .Osm, number: 9 }
+    Property { kind: .Int, part: .Osm, number: 10 }
+    Property { kind: .Int, part: .Osm, number: 11 }
+    Property { kind: .Bool, part: .Osm, number: 12 }
+    Property { kind: .Int, part: .Osm, number: 15, optional: true }
+    Property { kind: .Int, part: .Osm, number: 17, optional: true }
+    Property { kind: .Int, part: .Osm, number: 18, optional: true }
+    Property { kind: .Int, part: .Osm, number: 19, optional: true }
+    Property { kind: .Roads, part: .Osm, number: 16 }
+    Property { kind: .Int, part: .Osm, number: 16 }
+    Property { kind: .Text, part: .Osm, number: 20 }
+    Property { kind: .Int, part: .Google, number: 8 }
+    Property { kind: .Int, part: .Google, number: 7 }
+    Property { kind: .Real, part: .Google, number: 2 }
+    Property { kind: .Real, part: .Google, number: 3 }
+    Property { kind: .Int, part: .Google, number: 4 }
+    Property { kind: .Int, part: .Google, number: 9 }
+    Property { kind: .Int, part: .Google, number: 10 }
+    Property { kind: .Int, part: .Google, number: 11, optional: true }
+    Property { kind: .Int, part: .Google, number: 12, optional: true }
+    Property { kind: .Bool, part: .Google, number: 13 }
+    Property { kind: .Int, part: .Google, number: 14 }
+    Property { kind: .Text, part: .Nominatim, number: 1 }
+    Property { kind: .Text, part: .Nominatim, number: 2 }
+    Property { kind: .Text, part: .Nominatim, number: 3, optional: true }
+]
+
+const NAMES: [str; 35] = [
+    "Surface"
+    "Buildings10"
+    "Buildings25"
+    "Buildings100"
+    "Buildings200"
+    "Roads0"
+    "Roads10"
+    "Roads25"
+    "Roads50"
+    "Roads100"
+    "Roads200"
+    "Tunnels10"
+    "Tunnels200"
+    "IsResidential"
+    "ClosestCoast"
+    "ClosestLake"
+    "ClosestRiver"
+    "ClosestRailway"
+    "HighwayType"
+    "HighwayTypeCount"
+    "WayId"
+    "Month"
+    "Year"
+    "Lat"
+    "Lng"
+    "Heading"
+    "DrivingDirectionAngle"
+    "ArrowCount"
+    "Elevation"
+    "DescriptionLength"
+    "IsScout"
+    "ResolutionHeight"
+    "CountryCode"
+    "SubdivisionCode"
+    "County"
+]
+
+/// The number that stands for a missing value.
+pub const NONE: i32 = -2147483648
+
+pub fn Field.name(f: Field) -> str { NAMES[f.index()].clone() }
+
+pub fn Field.kind(f: Field) -> Kind { PROPERTIES[f.index()].kind }
+
+/// Whether locations can be without it.
+pub fn Field.optional(f: Field) -> bool { PROPERTIES[f.index()].optional }
+
+/// The property with exactly this name.
+pub fn field_named(name: str) -> Option<Field> {
+    for i in 0..NAMES.len() {
+        if NAMES[i] == name { return Field.at(i) }
+    }
+    .None
+}
+
+/// A property of a panorama that was looked up, as expressions about those name it.
+@derive(Copy, Eq, std.Enum)
+pub enum PanoField {
+    Lat
+    Lng
+    CountryCode
+    ArrowCount
+    DescriptionLength
+    DrivingDirectionAngle
+    Heading
+    Month
+    Year
+    IsScout
+    ResolutionHeight
+    Subdivision
+    PanoramaCount
+    Elevation
+}
+
+const PANO_NAMES: [str; 14] = [
+    "lat"
+    "lng"
+    "countryCode"
+    "arrowCount"
+    "descriptionLength"
+    "drivingDirectionAngle"
+    "heading"
+    "month"
+    "year"
+    "isScout"
+    "resolutionHeight"
+    "subdivision"
+    "panoramaCount"
+    "elevation"
+]
+
+pub fn PanoField.name(f: PanoField) -> str { PANO_NAMES[f.index()].clone() }
+
+pub fn PanoField.kind(f: PanoField) -> Kind {
+    match f {
+        .Lat | .Lng | .Heading => .Real
+        .CountryCode | .Subdivision => .Text
+        .IsScout => .Bool
+        _ => .Int
+    }
+}
+
+/// What a column holds.
+@derive(Copy, Eq)
+pub enum Source {
+    Property(Field)
+    Pano(PanoField)
+    /// The text that external data has for the key at this index, or an empty one.
+    ExternalText(u64)
+    /// The number that external data or else a grid has for the key at this index, or NaN.
+    ExternalNumber(u64)
+}
+
+/// Which columns a table has. Expressions are compiled against one, adding what they need.
+pub struct Schema {
+    /// The columns of whole numbers, which also hold flags and the ids of texts.
+    pub ints: Vec<Source> = []
+    pub reals: Vec<Source> = []
+    /// The keys of external data that expressions ask for.
+    pub keys: Vec<str> = []
+    /// Texts that have the same id in every table. The empty text is 0.
+    pub texts: Vec<str> = [""]
+    /// Whether the rows are panoramas that were looked up, whose properties are a `PanoField`.
+    pub is_about_panos: bool = false
+}
+
+/// The names that expressions can use.
+pub fn Schema.names(s: Schema) -> Vec<str> {
+    if s.is_about_panos { PANO_NAMES.to_vec() } else { NAMES.to_vec() }
+}
+
+/// The property with this name and what values it has.
+pub fn Schema.property(s: Schema, name: str) -> Option<(Kind, Source)> {
+    if !s.is_about_panos {
+        let f = field_named(name) ?? return .None
+        return .Some((f.kind(), .Property(f)))
+    }
+    for f in PanoField.values() {
+        if f.name() == name { return .Some((f.kind(), .Pano(f))) }
+    }
+    .None
+}
+
+/// The int column that holds `source`, added if there's none.
+pub fn Schema.int_column(mut s: Schema, source: Source) -> u32 { column(mut s.ints, source) }
+
+/// The real column that holds `source`, added if there's none.
+pub fn Schema.real_column(mut s: Schema, source: Source) -> u32 { column(mut s.reals, source) }
+
+priv fn column(mut columns: Vec<Source>, source: Source) -> u32 {
+    for i in 0..columns.len() {
+        if columns[i] == source { return i.to_u32() }
+    }
+    columns.push(source)
+    (columns.len() - 1).to_u32()
+}
+
+/// The index of an external data key, added if it's new.
+pub fn Schema.key(mut s: Schema, name: str) -> u64 { position(mut s.keys, name) }
+
+/// The id that `text` has in every table.
+pub fn Schema.text(mut s: Schema, text: str) -> i32 { position(mut s.texts, text).to_i32() }
+
+priv fn position(mut names: Vec<str>, name: str) -> u64 {
+    for i in 0..names.len() {
+        if names[i] == name { return i }
+    }
+    names.push(name.clone())
+    names.len() - 1
+}
+
+/// Texts by id.
+pub struct Texts {
+    ids: Map<str, i32> = Map.new()
+}
+
+pub fn Texts.new(fixed: Vec<str>) -> Texts {
+    let t = Texts {}
+    for text in fixed { t.ids.insert(text.clone(), t.ids.len().to_i32()) }
+    t
+}
+
+/// The id of a text, new if it hasn't been seen.
+pub fn Texts.id(mut t: Texts, bytes: [u8]) -> i32 {
+    if t.ids.lookup_bytes(bytes) is .Some(id) { return id }
+    let id = t.ids.len().to_i32()
+    t.ids.insert(std.text.from_utf8_lossy(bytes), id)
+    id
+}
+
+pub fn Texts.text(t: Texts, id: i32) -> view str from { t } { t.ids.keys_view()[id.to_u64()] }
+
+/// How many texts there are. Their ids count up from 0.
+pub fn Texts.len(t: Texts) -> i32 { t.ids.len().to_i32() }
+
+/// Locations, each a row.
+pub struct Table {
+    pub nodes: Vec<i64> = []
+    pub lat: Vec<f64> = []
+    pub lng: Vec<f64> = []
+    /// Where each location's record starts in its file.
+    pub at: Vec<u32> = []
+    /// The int columns, row after row.
+    pub ints: Vec<i32> = []
+    /// The real columns, row after row.
+    pub reals: Vec<f64> = []
+    pub int_columns: u64 = 0
+    pub real_columns: u64 = 0
+    pub texts: Texts = Texts {}
+    /// The files that the rows came from, in order, and the row where each begins.
+    pub files: Vec<(str, u64)> = []
+}
+
+pub fn Table.new(s: Schema) -> Table {
+    Table { int_columns: s.ints.len(), real_columns: s.reals.len(), texts: Texts.new(s.texts) }
+}
+
+pub fn Table.len(t: Table) -> u64 { t.nodes.len() }
+
+/// A row's value in an int column.
+@inline(always)
+pub fn Table.int(t: Table, row: u64, column: u32) -> i32 { t.ints[row * t.int_columns + column.to_u64()] }
+
+/// A row's value in a real column.
+@inline(always)
+pub fn Table.real(t: Table, row: u64, column: u32) -> f64 { t.reals[row * t.real_columns + column.to_u64()] }
+
+/// The file a row came from.
+pub fn Table.file(t: Table, row: u64) -> view str from { t } {
+    let i = t.files.len() - 1
+    while t.files[i].1 > row { i -= 1 }
+    t.files[i].0
+}
+
+const NO_COLUMN: u8 = 255
+
+/// Which columns each field of a record goes to.
+priv struct Layout {
+    google: [u8; 32] = [NO_COLUMN; 32]
+    osm: [u8; 32] = [NO_COLUMN; 32]
+    nominatim: [u8; 32] = [NO_COLUMN; 32]
+    road_count: u8 = NO_COLUMN
+    /// Real columns for Google's latitude and longitude.
+    lat: u8 = NO_COLUMN
+    lng: u8 = NO_COLUMN
+    /// A new row's values, before its record is read.
+    ints: Vec<i32> = []
+    reals: Vec<f64> = []
+}
+
+priv fn layout(s: Schema) -> Layout {
+    let l = Layout {}
+    for i in 0..s.ints.len() {
+        let value: i32 = 0
+        if s.ints[i] is .Property(f) {
+            let number = PROPERTIES[f.index()].number.to_u64()
+            let column = i.to_u8()
+            if f == .HighwayTypeCount {
+                l.road_count = column
+            } else {
+                match PROPERTIES[f.index()].part {
+                    .Google => l.google[number] = column
+                    .Osm => l.osm[number] = column
+                    .Nominatim => l.nominatim[number] = column
+                }
+            }
+            if PROPERTIES[f.index()].optional { value = NONE }
+        }
+        l.ints.push(value)
+    }
+    for i in 0..s.reals.len() {
+        if s.reals[i] == .Property(.Lat) { l.lat = i.to_u8() }
+        if s.reals[i] == .Property(.Lng) { l.lng = i.to_u8() }
+        l.reals.push(if s.reals[i] is .Property(_) { 0.0 } else { std.f64.NAN })
+    }
+    l
+}
+
+/// Adds the locations of a data file as rows.
+pub fn Table.read(mut t: Table, s: Schema, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    t.files.push((path.clone(), t.len()))
+    scan(mut t, layout(s), map.view_of())
+    map.close()?
+}
+
+/// Linux reads at most this much for one hint, whatever it's asked for.
+const HINT: u64 = 131072
+
+/// Has the disk start on a data file that `Table.read` is about to need. That's much faster than
+/// reading each bit of it when it turns out to be missing, and other work can go on meanwhile.
+pub fn fetch(path: str) needs { std.sys.Fs } {
+    // It only saves time. A file that can't be read is reported when it's needed.
+    let _: Option<()> = try hint(path)
+}
+
+priv fn hint(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    let _: Option<()> = try hint_all(file)
+    std.sys.Fs.close(move file)?
+}
+
+priv fn hint_all(file: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(file)?
+    let at: u64 = 0
+    while at < size {
+        std.sys.advise_file(file.borrow(), at, HINT, .WillNeed)?
+        at += HINT
+    }
+}
+
+@overflow(wrap)
+priv fn scan(mut t: Table, l: Layout, b: [u8]) {
+    // Records are about 180 bytes, so this is rarely too little and never much too much.
+    let rows = b.len() / 150 + 1
+    t.nodes.reserve(rows)
+    t.lat.reserve(rows)
+    t.lng.reserve(rows)
+    t.at.reserve(rows)
+    t.ints.reserve(rows * t.int_columns)
+    t.reals.reserve(rows * t.real_columns)
+    let way: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The last text seen in each column: where it was and its id. The next one is often the same.
+    let last: Vec<(u64, u64, i32)> = Vec.filled(t.int_columns, (0, 0, -1))
+    let at: u64 = 0
+    while at < b.len() {
+        t.at.push(at.to_u32())
+        at += 1
+        let end = varint(b, mut at)
+        end += at
+        let first_int = t.ints.len()
+        let first_real = t.reals.len()
+        t.ints.append_copy(l.ints)
+        t.reals.append_copy(l.reals)
+        let node: i64 = 0
+        let lat: f64 = 0.0
+        let lng: f64 = 0.0
+        while at < end {
+            let tag = varint(b, mut at)
+            match tag {
+                8 => node = varint(b, mut at).to_i64()
+                17 => lat = fixed64(b, mut at)
+                25 => lng = fixed64(b, mut at)
+                34 => {
+                    let stop = varint(b, mut at)
+                    stop += at
+                    while at < stop {
+                        let tag = varint(b, mut at)
+                        if tag == 17 && l.lat != NO_COLUMN {
+                            t.reals[first_real + l.lat.to_u64()] = fixed64(b, mut at)
+                        } else if tag == 25 && l.lng != NO_COLUMN {
+                            t.reals[first_real + l.lng.to_u64()] = fixed64(b, mut at)
+                        } else {
+                            let column = l.google[(tag >> 3) & 31]
+                            if column == NO_COLUMN {
+                                skip(b, tag, mut at)
+                            } else {
+                                t.ints[first_int + column.to_u64()] = if tag == 33 {
+                                    fixed64(b, mut at).round_ties_even().to_i32()
+                                } else {
+                                    varint(b, mut at).to_i32()
+                                }
+                            }
+                        }
+                    }
+                }
+                42 => {
+                    let stop = varint(b, mut at)
+                    stop += at
+                    way.clear()
+                    while at < stop {
+                        let tag = varint(b, mut at)
+                        let column = l.osm[(tag >> 3) & 31]
+                        if tag == 128 {
+                            let roads = varint(b, mut at)
+                            if column != NO_COLUMN { t.ints[first_int + column.to_u64()] = roads.to_i32() }
+                            if l.road_count != NO_COLUMN {
+                                t.ints[first_int + l.road_count.to_u64()] = roads.popcount().to_i32()
+                            }
+                        } else if column == NO_COLUMN {
+                            skip(b, tag, mut at)
+                        } else if tag == 106 {
+                            t.ints[first_int + column.to_u64()] = text_id(mut t.texts, b, mut at, mut last[column.to_u64()])
+                        } else if tag >> 3 == 20 {
+                            push_ways(b, tag, mut at, mut way)
+                            t.ints[first_int + column.to_u64()] = t.texts.id(way.view_of())
+                        } else {
+                            t.ints[first_int + column.to_u64()] = varint(b, mut at).to_i32()
+                        }
+                    }
+                }
+                50 => {
+                    let stop = varint(b, mut at)
+                    stop += at
+                    while at < stop {
+                        let tag = varint(b, mut at)
+                        let column = l.nominatim[(tag >> 3) & 31]
+                        if column == NO_COLUMN {
+                            skip(b, tag, mut at)
+                        } else {
+                            t.ints[first_int + column.to_u64()] = text_id(mut t.texts, b, mut at, mut last[column.to_u64()])
+                        }
+                    }
+                }
+                _ => skip(b, tag, mut at)
+            }
+        }
+        t.nodes.push(node)
+        t.lat.push(lat)
+        t.lng.push(lng)
+    }
+}
+
+/// Reads one varint.
+@inline(always) @overflow(wrap)
+priv fn varint(b: [u8], mut at: u64) -> u64 {
+    let first = b[at].to_u64()
+    at += 1
+    if first < 128 { return first }
+    let value = first & 127
+    let shift: u64 = 7
+    while true {
+        let next = b[at].to_u64()
+        at += 1
+        value = value | ((next & 127) << shift)
+        if next < 128 { return value }
+        shift += 7
+    }
+    value
+}
+
+@inline(always) @overflow(wrap)
+priv fn fixed64(b: [u8], mut at: u64) -> f64 {
+    let bits = std.bytes.load_u64_le(b, at)
+    at += 8
+    std.f64.from_bits(bits)
+}
+
+/// Moves past the value of a field nobody asked for.
+@inline(always) @overflow(wrap)
+priv fn skip(b: [u8], tag: u64, mut at: u64) {
+    match tag & 7 {
+        0 => {
+            while b[at] >= 128 { at += 1 }
+            at += 1
+        }
+        1 => at += 8
+        2 => {
+            let len = varint(b, mut at)
+            at += len
+        }
+        _ => at += 4
+    }
+}
+
+@inline @overflow(wrap)
+priv fn text_id(mut texts: Texts, b: [u8], mut at: u64, mut last: (u64, u64, i32)) -> i32 {
+    let len = varint(b, mut at)
+    let from = at
+    at += len
+    let (seen, seen_len, seen_id) = last
+    if seen_id >= 0 && seen_len == len && b[seen..seen + seen_len] == b[from..at] { return seen_id }
+    let id = texts.id(b[from..at])
+    last = (from, len, id)
+    id
+}
+
+/// Adds the way ids of one field to `out`, with bars between: older files have a field for each
+/// and newer ones may pack them.
+@overflow(wrap)
+priv fn push_ways(b: [u8], tag: u64, mut at: u64, mut out: std.bytes.Bytes) {
+    let end = at + 1
+    if tag & 7 == 2 {
+        let len = varint(b, mut at)
+        end = at + len
+    }
+    while at < end {
+        if out.len() > 0 { out.push_byte('|') }
+        out.push_i64(varint(b, mut at).to_i64())
+    }
+}
+
+/// Everything about one location.
+pub struct Location {
+    pub node: i64 = 0
+    /// Where the panorama is, which can differ a little from where the map data has the road.
+    pub lat: f64 = 0.0
+    pub lng: f64 = 0.0
+    pub pano_id: str = ""
+    pub country: str = ""
+    pub subdivision: str = ""
+    pub county: str = ""
+    pub surface: str = ""
+    /// The ids of the ways it's on, with bars between.
+    pub ways: str = ""
+    /// The number that each `Field` has, or `NONE`.
+    pub numbers: [i32; 35] = [0; 35]
+    /// A tag for the map, set when a preference filter picked it.
+    pub tag: str = ""
+    /// The name of its subdivision and how many panoramas there are, if it was looked up.
+    pub subdivision_name: str = ""
+    pub panoramas: i32 = 1
+}
+
+/// A location that nothing is known about.
+pub fn Location.blank() -> Location {
+    let l = Location {}
+    for i in 0..PROPERTIES.len() {
+        if PROPERTIES[i].optional { l.numbers[i] = NONE }
+    }
+    l
+}
+
+/// A property that's a whole number or a flag.
+pub fn Location.number(l: Location, f: Field) -> i32 { l.numbers[f.index()] }
+
+pub fn Location.set(mut l: Location, f: Field, value: i32) { l.numbers[f.index()] = value }
+
+/// Reads the whole record that starts at `start`.
+@overflow(wrap)
+pub fn read_location(b: [u8], start: u64) -> Location {
+    let l = Location.blank()
+    let ways: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at = start + 1
+    let end = varint(b, mut at)
+    end += at
+    while at < end {
+        let tag = varint(b, mut at)
+        if tag == 8 {
+            l.node = varint(b, mut at).to_i64()
+            continue
+        }
+        if tag != 34 && tag != 42 && tag != 50 {
+            skip(b, tag, mut at)
+            continue
+        }
+        let part: Part = if tag == 34 { .Google } else if tag == 42 { .Osm } else { .Nominatim }
+        let stop = varint(b, mut at)
+        stop += at
+        while at < stop {
+            let tag = varint(b, mut at)
+            match (part, tag) {
+                (.Google, 10) => l.pano_id = text(b, mut at)
+                (.Google, 17) => l.lat = fixed64(b, mut at)
+                (.Google, 25) => l.lng = fixed64(b, mut at)
+                (.Google, 33) => l.numbers[Field.Heading.index()] = fixed64(b, mut at).round_ties_even().to_i32()
+                (.Osm, 106) => l.surface = text(b, mut at)
+                (.Nominatim, 10) => l.country = text(b, mut at)
+                (.Nominatim, 18) => l.subdivision = text(b, mut at)
+                (.Nominatim, 26) => l.county = text(b, mut at)
+                _ => {
+                    if part == .Osm && tag >> 3 == 20 {
+                        push_ways(b, tag, mut at, mut ways)
+                    } else if tag & 7 == 0 {
+                        let value = varint(b, mut at).to_i32()
+                        for i in 0..PROPERTIES.len() {
+                            if PROPERTIES[i].part == part && PROPERTIES[i].number.to_u64() == tag >> 3 {
+                                l.numbers[i] = value
+                            }
+                        }
+                    } else {
+                        skip(b, tag, mut at)
+                    }
+                }
+            }
+        }
+    }
+    let roads = l.numbers[Field.HighwayType.index()].to_u32()
+    l.numbers[Field.HighwayTypeCount.index()] = roads.popcount().to_i32()
+    l.ways = ways.to_str() ?? ""
+    l
+}
+
+@overflow(wrap)
+priv fn text(b: [u8], mut at: u64) -> str {
+    let len = varint(b, mut at)
+    let from = at
+    at += len
+    std.text.from_utf8_lossy(b[from..at])
+}

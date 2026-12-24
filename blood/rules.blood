@@ -1,0 +1,231 @@
+/// The rules that decide which locations of a region the map can use.
+namespace vali.rules
+
+/// Countries where a panorama without a description, or by a scout, is as good as any.
+const FINE_WITHOUT_DESCRIPTION: [str; 23] = ["CX", "CC", "MP", "GU", "EG", "ML", "MG", "PN", "GL", "MN", "KR", "FO", "UG", "KG", "RW", "LB", "RE", "MQ", "NP", "PK", "BY", "UM", "XK"]
+
+pub fn is_fine_without_description(country: str) -> bool { FINE_WITHOUT_DESCRIPTION.any({ code => code == country }) }
+
+/// That rule as an expression. It also holds for some regions.
+priv fn fine_without_description() -> str {
+    "CountryCode in ['${std.text.join(FINE_WITHOUT_DESCRIPTION.to_vec(), "', '")}'] or SubdivisionCode in ['NO-21', 'CA-NU', 'US-AK', 'BR-PE']"
+}
+
+/// Countries that were covered again with a worse camera, and since when.
+const WORSE_SINCE: [(str, i32); 3] = [("FI", 2022), ("EC", 2021), ("NG", 2021)]
+
+/// Rules compiled against the columns of a table.
+pub struct Rules {
+    filters: Vec<vali.expr.Program> = []
+    /// What the filters were made from.
+    pub expressions: Vec<str> = []
+    proximity: vali.definition.Proximity = vali.definition.Proximity {}
+    geometry: Vec<vali.definition.GeometryFilter> = []
+    neighbors: Vec<Neighbors> = []
+    /// The cells that neighbours are looked up by.
+    precision: vali.geo.Precision = .Six
+}
+
+/// A rule about the locations around one.
+priv struct Neighbors {
+    radius: i32
+    bound: Bound
+    /// Whether it's enough if the rule holds for the neighbours on one side.
+    any_side: bool
+    /// What a neighbour that counts is like, by itself and compared to the location.
+    alone: vali.expr.Program
+    compared: vali.expr.Program
+}
+
+@derive(Copy)
+priv enum Bound {
+    AtLeast(u64)
+    AtMost(u64)
+    All
+    /// In percent of all neighbours.
+    ShareAtLeast(u64)
+    ShareAtMost(u64)
+}
+
+/// What rules are made from.
+pub struct Source {
+    pub expression: str = ""
+    pub proximity: vali.definition.Proximity = vali.definition.Proximity {}
+    pub geometry: Vec<vali.definition.GeometryFilter> = []
+    pub neighbors: Vec<vali.definition.NeighborFilter> = []
+}
+
+/// Compiles rules, adding the columns they need to `schema`. They leave out the filters in `passed`,
+/// for locations that are known to have passed those.
+pub fn compile(d: vali.definition.Definition, source: Source, passed: Vec<str>, mut schema: vali.table.Schema) -> Rules fails { vali.expr.Invalid } {
+    let rules = Rules { proximity: source.proximity.clone(), geometry: source.geometry.clone() }
+    let expression = source.expression.clone()
+    if d.default_filters {
+        for (country, year) in WORSE_SINCE {
+            rules.expressions.push("CountryCode neq '$country' or ResolutionHeight gte 8192 or Year lt $year")
+        }
+    }
+    // Asking about one of these turns off the rule about it.
+    if !expression.contains("Tunnels") { rules.expressions.push("Tunnels10 eq 0") }
+    if !expression.contains("DescriptionLength") && !expression.contains("IsScout") {
+        rules.expressions.push("((DescriptionLength eq null or DescriptionLength gt 0) and IsScout eq false) or ${fine_without_description()}")
+    }
+    if expression != "" { rules.expressions.push(expression) }
+    rules.expressions.retain { e => !passed.contains(e) }
+    for e in rules.expressions { rules.filters.push(vali.expr.filter(e, mut schema, false)?) }
+    for f in source.neighbors {
+        let limit = (f.limit ?? 0).to_u64()
+        let program = vali.expr.filter(if f.expression == "" { "*" } else { f.expression }, mut schema, true)?
+        let (alone, compared) = program.split()
+        rules.neighbors.push(Neighbors {
+            radius: f.radius
+            bound: match f.bound {
+                "gte" => .AtLeast(limit)
+                "lte" => .AtMost(limit)
+                "none" => .AtMost(0)
+                "all" => .All
+                "percentage-gte" => .ShareAtLeast(limit)
+                "percentage-lte" => .ShareAtMost(limit)
+                _ => .AtLeast(1)
+            }
+            any_side: f.each_direction && (f.bound == "gte" || f.bound == "lte" || f.bound == "none")
+            alone
+            compared
+        })
+    }
+    // All of a map's rules look neighbours up by the same cells.
+    for f in vali.definition.all_neighbor_filters(d) {
+        if f.radius > 500 { rules.precision = .Five }
+    }
+    rules
+}
+
+/// Whether the rules look at the locations around one.
+pub fn Rules.look_around(r: Rules) -> bool { !r.neighbors.is_empty() }
+
+/// All of a table's locations, for looking up neighbours.
+pub fn Rules.index(r: Rules, t: vali.table.Table) -> vali.near.Index {
+    let rows: Vec<u32> = Vec.from_fn(t.len()) { i => i.to_u32() }
+    vali.near.build(r.precision, rows, t.nodes, t.lat, t.lng)
+}
+
+/// Keeps the rows that follow the rules, in any order. `all` has every location of the table if the
+/// rules look around.
+pub fn Rules.apply(r: Rules, files: vali.files.Files, t: vali.table.Table, all: vali.near.Index, mut rows: Vec<u32>) needs { std.tasks.Tasks } {
+    for f in r.filters { f.select(t, mut rows) }
+    if r.proximity.radius > 0 {
+        if files.places.get_view(r.proximity.path) is .Some(places) { stay_near(places, r.proximity.radius, t, mut rows) }
+    }
+    if !r.geometry.is_empty() { stay_inside(r.geometry, files, t, mut rows) }
+    for n in r.neighbors {
+        let places = vali.near.build(r.precision, rows, t.nodes, t.lat, t.lng)
+        let good = n.check(t, places, all)
+        rows.clear()
+        for i in 0..places.len() {
+            if good[i] { rows.push(places.rows[i]) }
+        }
+    }
+}
+
+/// Keeps the rows within `radius` metres of any of the places.
+priv fn stay_near(places: vali.places.Places, radius: i32, t: vali.table.Table, mut rows: Vec<u32>) needs { std.tasks.Tasks } {
+    let precision: vali.geo.Precision = if radius < 500 { .Six } else if radius < 3000 { .Five } else { .Four }
+    // The list can be for the whole world, so leave out what's too far north or south.
+    let (south, north) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for row in rows {
+        south = south.min(t.lat[row.to_u64()])
+        north = north.max(t.lat[row.to_u64()])
+    }
+    let margin = radius.to_f64() / 100000.0
+    let useful: Vec<u32> = [i.to_u32() for i in 0..places.len() if places.lat[i] >= south - margin && places.lat[i] <= north + margin]
+    let points = vali.near.build(precision, useful, [], places.lat, places.lng)
+    let candidates = vali.near.build(precision, rows, t.nodes, t.lat, t.lng)
+    let near = vali.near.count_near(candidates, points, radius, 1)
+    rows.clear()
+    for i in 0..near.len() {
+        if near[i] > 0 { rows.push(candidates.rows[i]) }
+    }
+}
+
+/// Keeps the rows on the right side of the areas' borders.
+priv fn stay_inside(filters: Vec<vali.definition.GeometryFilter>, files: vali.files.Files, t: vali.table.Table, mut rows: Vec<u32>) {
+    let any = filters[0].combination == "union"
+    let names = [vali.files.area_name(f) for f in filters]
+    vali.expr.keep(mut rows) { row =>
+        let good = !any
+        for i in 0..filters.len() {
+            if good == any { break }
+            if files.areas.get_view(names[i]) is .Some(area) {
+                good = area.covers(t.lng[row], t.lat[row]) == (filters[i].inclusion != "exclude")
+            }
+        }
+        good
+    }
+}
+
+/// Whether the rule holds for each of the places.
+priv fn Neighbors.check(n: Neighbors, t: vali.table.Table, places: vali.near.Index, all: vali.near.Index) -> Vec<bool> needs { std.tasks.Tasks } {
+    let matching = all.only(n.alone.check(t, all.rows))
+    match n.bound {
+        .AtLeast(limit) => {
+            if n.any_side { return n.check_sides(t, places, matching, limit) { count => count >= limit } }
+            [count.to_u64() >= limit for count in n.count(t, places, matching, limit)]
+        }
+        .AtMost(limit) => {
+            if n.any_side { return n.check_sides(t, places, matching, limit + 1) { count => count <= limit } }
+            [count.to_u64() <= limit for count in n.count(t, places, matching, limit + 1)]
+        }
+        .All => {
+            let (some, total) = (n.count(t, places, matching, std.u64.MAX), vali.near.count_near(places, all, n.radius, std.u64.MAX))
+            [total[i] > 0 && some[i] == total[i] for i in 0..places.len()]
+        }
+        .ShareAtLeast(percent) => {
+            let (some, total) = (n.count(t, places, matching, std.u64.MAX), vali.near.count_near(places, all, n.radius, std.u64.MAX))
+            [total[i] > 0 && some[i].to_u64() * 100 >= percent * total[i].to_u64() for i in 0..places.len()]
+        }
+        .ShareAtMost(percent) => {
+            let (some, total) = (n.count(t, places, matching, std.u64.MAX), vali.near.count_near(places, all, n.radius, std.u64.MAX))
+            [some[i].to_u64() * 100 <= percent * total[i].to_u64() for i in 0..places.len()]
+        }
+    }
+}
+
+/// How many of the points are neighbours that count, for each place.
+priv fn Neighbors.count(n: Neighbors, t: vali.table.Table, places: vali.near.Index, points: vali.near.Index, enough: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if n.compared.is_always() { return vali.near.count_near(places, points, n.radius, enough) }
+    n.count_on_side(.Any, t, places, points, enough)
+}
+
+/// Where neighbours are from a location.
+@derive(Copy)
+priv enum Side { Any, East, West, South, North }
+
+priv fn Neighbors.count_on_side(n: Neighbors, side: Side, t: vali.table.Table, places: vali.near.Index, points: vali.near.Index, enough: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let counts: Vec<u32> = Vec.filled(places.len(), 0)
+    std.tasks.par_for_chunks_mut(mut counts, 4096) { chunk, mut out =>
+        vali.near.count_some(places, chunk * 4096, points, n.radius, enough, mut out) { i, j =>
+            let there = match side {
+                .Any => true
+                .East => points.lng[j] > places.lng[i]
+                .West => points.lng[j] < places.lng[i]
+                .South => points.lat[j] < places.lat[i]
+                .North => points.lat[j] > places.lat[i]
+            }
+            there && n.compared.accepts(t, points.rows[j].to_u64(), places.rows[i].to_u64())
+        }
+    }
+    counts
+}
+
+/// Whether `good` accepts the count on any of the four sides of each place.
+priv fn Neighbors.check_sides(n: Neighbors, t: vali.table.Table, places: vali.near.Index, points: vali.near.Index, enough: u64, good: |u64| -> bool) -> Vec<bool> needs { std.tasks.Tasks } {
+    let out: Vec<bool> = Vec.filled(places.len(), false)
+    let sides: [Side; 4] = [.East, .West, .South, .North]
+    for side in sides {
+        let counts = n.count_on_side(side, t, places, points, enough)
+        for i in 0..out.len() {
+            if good(counts[i].to_u64()) { out[i] = true }
+        }
+    }
+    out
+}

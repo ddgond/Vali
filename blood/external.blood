@@ -1,0 +1,78 @@
+/// Values that map makers bring along for locations, by node id.
+namespace vali.external
+
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+/// The values of the keys that a map's expressions ask for.
+pub struct Values {
+    keys: Vec<str>
+    /// Where each location's values begin in `values`, which has one for each key.
+    rows: Map<i64, u64> = Map.new()
+    values: Vec<str> = []
+}
+
+pub fn Values.new(keys: Vec<str>) -> Values { Values { keys: keys.clone() } }
+
+/// Adds what a file has: `{"node id": {"key": "value"}}`. Later values replace earlier ones.
+pub fn Values.add(mut v: Values, json: [u8]) fails { Invalid } {
+    try { read(mut v, json)?; () } catch {
+        std.json.Bad { at, expected, .. } => fail Invalid { message: "Expected $expected at byte $at." }
+    }
+}
+
+priv fn read(mut v: Values, json: [u8]) fails { std.json.Bad } {
+    let p = std.json.Pull.new(json)
+    p.enter_object()?
+    while true {
+        let .Some(raw) = p.next_field_key()? else { break }
+        let node: Option<i64> = try std.num.parse_i64(std.text.from_utf8_lossy(raw))
+        let .Some(node) = node else {
+            p.skip_value()?
+            continue
+        }
+        p.enter_object()?
+        while true {
+            let .Some(raw) = p.next_field_key()? else { break }
+            let key: Option<u64> = .None
+            for i in 0..v.keys.len() {
+                if std.json.key_eq(raw, v.keys[i]) { key = .Some(i) }
+            }
+            if key is .Some(k) {
+                let row = match v.rows.index_of_opt(node) {
+                    .Some(i) => v.rows.values_view()[i]
+                    .None => {
+                        v.rows.insert(node, v.values.len())
+                        for _ in v.keys { v.values.push("") }
+                        v.values.len() - v.keys.len()
+                    }
+                }
+                v.values[row + k] = p.read_str()?
+            } else {
+                p.skip_value()?
+            }
+        }
+    }
+}
+
+/// A location's value for the key at this index, or an empty one.
+pub fn Values.text(v: Values, node: i64, key: u64) -> view str from { v } {
+    if v.rows.index_of_opt(node) is .Some(i) { return v.values[v.rows.values_view()[i] + key] }
+    ""
+}
+
+/// A location's value for the key at this index as a number, if it is one.
+pub fn Values.number(v: Values, node: i64, key: u64) -> Option<f64> { parse(v.text(node, key)) }
+
+/// Reads a number the way .NET does by default: spaces around it and commas between its digits are
+/// fine, and brackets make it negative.
+priv fn parse(text: str) -> Option<f64> {
+    let digits = text.trim()
+    if digits == "" { return .None }
+    let negative = digits.starts_with("(") && digits.ends_with(")")
+    if negative { digits = digits[1..digits.len() - 1].clone() }
+    let value: Option<f64> = try std.num.parse_f64(digits.replace(",", ""))
+    if value is .Some(x) { .Some(if negative { -x } else { x }) } else { .None }
+}

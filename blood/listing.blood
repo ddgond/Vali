@@ -1,0 +1,88 @@
+/// The commands that show how maps are divided: over countries, and over the regions of a country.
+namespace vali.listing
+
+/// There's nothing to show.
+@derive(Eq, Show)
+pub struct Unknown {
+    pub message: str
+}
+
+/// What share of a map each country gets, relative to the others. `names` has country codes and
+/// groups of countries, with commas between, and `map` is the short name of the map whose shares count.
+pub fn countries(names: str, map: str, as_table: bool) -> str fails { Unknown } {
+    let weights = vali.data.map_weights(map)
+    if weights.is_empty() { fail Unknown { message: "Unknown distribution $map." } }
+    let shares = vali.defaults.country_shares([names.clone()], weights)
+    let codes = shares.keys()
+    codes.sort_unstable()
+    if !as_table { return vali.print.json([("countryDistribution", [(code.clone(), (shares.get(code) ?? 0).to_i64()) for code in codes])]) }
+    let columns: Vec<vali.print.Column> = [vali.print.Column { heading: "Country code" }, vali.print.Column { heading: "Name" }, vali.print.Column { heading: "Weight" }]
+    let rows: Vec<Vec<str>> = []
+    for code in codes { rows.push([code.clone(), vali.data.country_name(code), "${shares.get(code) ?? 0}"]) }
+    vali.print.table(columns, rows)
+}
+
+/// How far apart the locations are that count for a region's share.
+const APART: i32 = 2000
+
+/// A country's regions as `vali.data` lists them, with the shares that their data gives: how many
+/// locations fit 2 km apart. For when the data of a country has changed.
+pub fn shares(country: str, data: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Unknown } {
+    let all = vali.data.subdivisions()
+    let codes = vali.store.regions(all, country)
+    let results = std.tasks.par_map_dynamic(codes, 1) { code =>
+        let result: Result<u64, Unknown> = try share(vali.store.file(data, country, code))
+        result
+    }
+    let out = "$country\n"
+    for i in 0..codes.len() {
+        let count = match results[i] {
+            .Ok(count) => count
+            .Err(e) => fail Unknown { message: e.message.clone() }
+        }
+        out.push("${codes[i]} | $count | ${vali.data.subdivision_name(all, country, codes[i]) ?? codes[i].clone()}\n")
+    }
+    out
+}
+
+/// How many locations of a data file fit 2 km apart. Each cell of about 39 x 20 km is thinned out
+/// first, which takes much less time.
+priv fn share(path: str) -> u64 needs { std.sys.Fs } fails { Unknown } {
+    let schema = vali.table.Schema {}
+    let table = vali.table.Table.new(schema)
+    try { table.read(schema, path)? } catch { _ => fail Unknown { message: "$path can't be read." } }
+    // Always the same order, so that the shares only change with the data.
+    let rng = std.rand.seeded(0)
+    let order = vali.distribute.random_order(table.len(), [], mut rng)
+    let points = vali.distribute.Points { lat: [table.lat[row.to_u64()] for row in order], lng: [table.lng[row.to_u64()] for row in order] }
+    let cells = vali.geo.Cells.of(.Four)
+    let numbers: Vec<u64> = [cells.cell(points.lat[i], points.lng[i]) for i in 0..points.len()]
+    let some: Vec<u32> = []
+    for group in vali.distribute.groups(numbers) {
+        for i in vali.distribute.place(points.select(group), vali.distribute.Points {}, group.len(), APART + 100) { some.push(group[i.to_u64()]) }
+    }
+    let rest = points.select(some)
+    vali.distribute.place(rest, vali.distribute.Points {}, rest.len(), APART).len()
+}
+
+/// What share of a country each of its regions gets, relative to the others.
+pub fn subdivisions(names: str, as_table: bool) -> str fails { Unknown } {
+    let all = vali.data.subdivisions()
+    let codes = [code.clone() for code in vali.defaults.expand_countries([names.clone()], vali.data.map_weights("")) if all.contains(code)]
+    if codes.is_empty() { fail Unknown { message: "There are no subdivisions for $names." } }
+    if as_table {
+        let rows: Vec<Vec<str>> = []
+        for code in codes {
+            if all.get_view(code) is .Some(regions) {
+                for r in regions.view_of() { rows.push([r.code.clone(), r.name.clone(), "${r.weight}"]) }
+            }
+        }
+        let columns: Vec<vali.print.Column> = [vali.print.Column { heading: "Code" }, vali.print.Column { heading: "Name" }, vali.print.Column { heading: "Weight" }]
+        return vali.print.table(columns, rows)
+    }
+    let groups: Vec<(str, Vec<(str, i64)>)> = []
+    for code in codes {
+        if all.get_view(code) is .Some(regions) { groups.push((code.clone(), [(r.code.clone(), r.weight.to_i64()) for r in regions.view_of()])) }
+    }
+    vali.print.json(groups)
+}

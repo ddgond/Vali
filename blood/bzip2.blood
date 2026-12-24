@@ -1,0 +1,401 @@
+/// Decompresses bzip2, the format of the files on Vali's server.
+///
+/// A file is made of blocks of up to 900 kB. Each block had its letters sorted by what comes after
+/// them (Burrows-Wheeler), then written as how recently each was last used, and then Huffman coded.
+/// This undoes those steps in the opposite order.
+namespace vali.bzip2
+
+/// Why data can't be decompressed.
+@derive(Eq, Show)
+pub struct Corrupt {
+    pub message: str
+}
+
+/// The first 48 bits of a block, and of the end of a stream.
+const BLOCK: u64 = 0x3141_5926_5359
+const END: u64 = 0x1772_4538_5090
+
+/// The longest code of a symbol, in bits.
+const MAX_LEN: u64 = 20
+/// Codes up to this long are found with one lookup.
+const FAST: u64 = 10
+const FAST_SIZE: u64 = 1024
+/// How many symbols in a row use the same code.
+const GROUP: u64 = 50
+/// How many codes a block can have.
+const MAX_CODES: u64 = 6
+/// Up to 256 bytes, two symbols for runs and one for the end.
+const MAX_SYMBOLS: u64 = 258
+
+/// Reads bits, most significant first.
+priv struct Bits {
+    at: u64 = 0
+    /// The next bits, from the top down. Below them are zeros.
+    buffer: u64 = 0
+    count: u64 = 0
+}
+
+/// Decompresses a whole file at once.
+pub fn decompress(input: [u8]) -> Vec<u8> fails { Corrupt } {
+    let out: Vec<u8> = []
+    decompress_to(input) { part => out.push_bytes(part) }?
+    out
+}
+
+/// Decompresses a whole file, which can have several streams after one another. `write` gets it in
+/// parts, so that a large one needn't fit in memory.
+pub fn decompress_to(input: [u8], write: |[u8]| -> () fails E) fails { Corrupt, E } {
+    let out: Vec<u8> = []
+    let bits = Bits {}
+    let block = Block.new()
+    while true {
+        // A stream starts at a whole byte. Anything else after one is ignored, as bzip2 does.
+        let start = bits.byte_position()
+        if start + 4 > input.len() || input[start..start + 3] != b"BZh" || input[start + 3] < '1' || input[start + 3] > '9' {
+            if start == 0 { fail Corrupt { message: "It isn't a bzip2 file." } }
+            return
+        }
+        bits = Bits { at: start + 4 }
+        block.limit = (input[start + 3] - '0').to_u64() * 100000
+        let combined: u32 = 0
+        while true {
+            let magic = take(input, mut bits, 24)? << 24 | take(input, mut bits, 24)?
+            if magic == END { break }
+            if magic != BLOCK { fail damaged() }
+            let expected = take(input, mut bits, 32)?.to_u32()
+            block.read(input, mut bits)?
+            out.clear()
+            block.write(mut out)?
+            let sum = checksum(out)
+            if sum != expected { fail damaged() }
+            combined = (combined << 1 | combined >> 31) ^ sum
+            write(out)?
+        }
+        if take(input, mut bits, 32)?.to_u32() != combined { fail damaged() }
+    }
+}
+
+priv fn damaged() -> Corrupt { Corrupt { message: "The file is damaged." } }
+
+priv fn cut_short() -> Corrupt { Corrupt { message: "The file is cut short." } }
+
+/// The byte after the last one that any bit was taken from.
+priv fn Bits.byte_position(b: Bits) -> u64 { b.at - b.count / 8 }
+
+@inline(always) @overflow(wrap)
+priv fn refill(input: [u8], mut b: Bits) {
+    if b.at + 8 <= input.len() {
+        b.buffer = b.buffer | (std.bytes.load_u64_be(input, b.at) >> b.count)
+        b.at += (63 - b.count) >> 3
+        b.count = b.count | 56
+    } else {
+        refill_slowly(input, mut b)
+    }
+}
+
+@cold @overflow(wrap)
+priv fn refill_slowly(input: [u8], mut b: Bits) {
+    while b.count <= 56 && b.at < input.len() {
+        b.buffer = b.buffer | (input[b.at].to_u64() << (56 - b.count))
+        b.at += 1
+        b.count += 8
+    }
+}
+
+/// Takes `n` bits, up to 32.
+@inline @overflow(wrap)
+priv fn take(input: [u8], mut b: Bits, n: u64) -> u64 fails { Corrupt } {
+    if b.count < n {
+        refill(input, mut b)
+        if b.count < n { fail cut_short() }
+    }
+    let value = b.buffer >> (64 - n)
+    b.buffer = b.buffer << n
+    b.count -= n
+    value
+}
+
+/// Takes one bit.
+@inline @overflow(wrap)
+priv fn flag(input: [u8], mut b: Bits) -> bool fails { Corrupt } { take(input, mut b, 1)? == 1 }
+
+/// A block being decompressed. Its buffers are used again for the next one.
+priv struct Block {
+    /// The most bytes a block can have in this stream.
+    limit: u64 = 900000
+    /// How many bytes it has, before runs are written out.
+    len: u64 = 0
+    /// Where the first byte is in the sorted order.
+    first: u64 = 0
+    /// The bytes in their sorted order, in the lowest 8 bits, and then where the next one is.
+    sorted: Vec<u32>
+    /// Which code each group of symbols uses.
+    selectors: Vec<u8> = []
+    /// For each code, symbols by the next bits, with the length of their code in the lowest 5
+    /// bits. 0 if the code is longer.
+    fast: Vec<u16>
+    /// The first code of each length, for each code, and where its symbols are in `symbols`.
+    first_code: [u32; 126] = [0; 126]
+    first_symbol: [u32; 126] = [0; 126]
+    /// How many codes of each length there are, for each code.
+    codes: [u32; 126] = [0; 126]
+    symbols: Vec<u16>
+}
+
+priv fn Block.new() -> Block {
+    Block {
+        sorted: Vec.filled(900000, 0)
+        fast: Vec.filled(MAX_CODES * FAST_SIZE, 0)
+        symbols: Vec.filled(MAX_CODES * MAX_SYMBOLS, 0)
+    }
+}
+
+/// Reads a block and sorts it back.
+priv fn Block.read(mut b: Block, input: [u8], mut bits: Bits) fails { Corrupt } {
+    if flag(input, mut bits)? { fail Corrupt { message: "It uses randomized blocks, which bzip2 stopped making in 1996." } }
+    b.first = take(input, mut bits, 24)?
+    let recent: [u8; 256] = [0; 256]
+    let used = read_bytes(input, mut bits, mut recent)?
+    if used == 0 { fail damaged() }
+    let symbols = used + 2
+    let codes = take(input, mut bits, 3)?
+    if codes < 2 || codes > MAX_CODES { fail damaged() }
+    b.read_selectors(input, mut bits, codes)?
+    for code in 0..codes { b.read_code(input, mut bits, code, symbols)? }
+    let counts: [u32; 256] = [0; 256]
+    b.read_symbols(input, mut bits, mut recent, symbols, mut counts)?
+    if b.first >= b.len { fail damaged() }
+    b.unsort(counts)
+}
+
+/// Reads which bytes the block has, in order. The result is how many.
+priv fn read_bytes(input: [u8], mut bits: Bits, mut recent: [u8]) -> u64 fails { Corrupt } {
+    let groups = take(input, mut bits, 16)?
+    let used: u64 = 0
+    for i in 0u64..16 {
+        if groups & (0x8000 >> i) == 0 { continue }
+        let bytes = take(input, mut bits, 16)?
+        for j in 0u64..16 {
+            if bytes & (0x8000 >> j) != 0 {
+                recent[used] = (i * 16 + j).to_u8()
+                used += 1
+            }
+        }
+    }
+    used
+}
+
+/// Which code each group of symbols uses: each is given as how recently that code was used.
+priv fn Block.read_selectors(mut b: Block, input: [u8], mut bits: Bits, codes: u64) fails { Corrupt } {
+    let recent: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    let count = take(input, mut bits, 15)?
+    if count == 0 { fail damaged() }
+    b.selectors.clear()
+    for _ in 0..count {
+        let i: u64 = 0
+        while flag(input, mut bits)? {
+            i += 1
+            if i >= codes { fail damaged() }
+        }
+        let code = recent[i]
+        while i > 0 {
+            recent[i] = recent[i - 1]
+            i -= 1
+        }
+        recent[0] = code
+        b.selectors.push(code)
+    }
+}
+
+/// Reads the lengths of a code's symbols, and prepares for decoding it. Codes of one length count
+/// up, in the order of their symbols.
+priv fn Block.read_code(mut b: Block, input: [u8], mut bits: Bits, code: u64, symbols: u64) fails { Corrupt } {
+    let lens: [u8; 258] = [0; 258]
+    let len = take(input, mut bits, 5)?
+    for i in 0..symbols {
+        while true {
+            if len < 1 || len > MAX_LEN { fail damaged() }
+            if !flag(input, mut bits)? { break }
+            if flag(input, mut bits)? { len -= 1 } else { len += 1 }
+        }
+        lens[i] = len.to_u8()
+    }
+    let base = code * 21
+    for i in 0u64..21 { b.codes[base + i] = 0 }
+    for i in 0..symbols { b.codes[base + lens[i].to_u64()] += 1 }
+    let next: u64 = 0
+    let position: u32 = 0
+    for i in 1..MAX_LEN + 1 {
+        next = next << 1
+        b.first_code[base + i] = next.to_u32()
+        b.first_symbol[base + i] = position
+        next += b.codes[base + i].to_u64()
+        position += b.codes[base + i]
+        if next > (1u64 << i) { fail damaged() }
+    }
+    let table = code * FAST_SIZE
+    for i in 0..FAST_SIZE { b.fast[table + i] = 0 }
+    let places: [u32; 21] = [0; 21]
+    for i in 1..MAX_LEN + 1 { places[i] = b.first_symbol[base + i] }
+    for i in 0..symbols {
+        let len = lens[i].to_u64()
+        let place = places[len]
+        places[len] += 1
+        b.symbols[code * MAX_SYMBOLS + place.to_u64()] = i.to_u16()
+        if len > FAST { continue }
+        let own = (b.first_code[base + len] + place - b.first_symbol[base + len]).to_u64()
+        let entry = (i << 5 | len).to_u16()
+        for k in (own << (FAST - len))..(own + 1 << (FAST - len)) { b.fast[table + k] = entry }
+    }
+}
+
+/// Reads the symbols and turns them into the sorted bytes, counting each byte.
+@overflow(wrap)
+priv fn Block.read_symbols(mut b: Block, input: [u8], mut bits: Bits, mut recent: [u8], symbols: u64, mut counts: [u32]) fails { Corrupt } {
+    let end = symbols - 1
+    let limit = b.limit
+    let len: u64 = 0
+    let run: u64 = 0
+    let run_bit: u64 = 0
+    let selector: u64 = 0
+    let left: u64 = 0
+    let code: u64 = 0
+    let table: u64 = 0
+    while true {
+        if left == 0 {
+            if selector >= b.selectors.len() { fail damaged() }
+            code = b.selectors[selector].to_u64()
+            table = code * FAST_SIZE
+            selector += 1
+            left = GROUP
+        }
+        left -= 1
+        if bits.count < MAX_LEN { refill(input, mut bits) }
+        let entry = b.fast[table + (bits.buffer >> (64 - FAST))].to_u64()
+        let symbol = entry >> 5
+        let size = entry & 31
+        if entry == 0 {
+            let (found, long) = b.find_long(code, bits.buffer)
+            if long == 0 { fail damaged() }
+            symbol = found
+            size = long
+        }
+        if size > bits.count { fail cut_short() }
+        bits.buffer = bits.buffer << size
+        bits.count -= size
+        if symbol < 2 {
+            // Runs are written in base 2, with the digits 1 and 2.
+            if run_bit > 20 { fail damaged() }
+            run += (symbol + 1) << run_bit
+            run_bit += 1
+            continue
+        }
+        if run > 0 {
+            if len + run > limit { fail damaged() }
+            let byte = recent[0]
+            counts[byte.to_u64()] += run.to_u32()
+            for i in len..len + run { b.sorted[i] = byte.to_u32() }
+            len += run
+            run = 0
+            run_bit = 0
+        }
+        if symbol == end { break }
+        if len >= limit { fail damaged() }
+        let i = symbol - 1
+        let byte = recent[i]
+        while i > 0 {
+            recent[i] = recent[i - 1]
+            i -= 1
+        }
+        recent[0] = byte
+        counts[byte.to_u64()] += 1
+        b.sorted[len] = byte.to_u32()
+        len += 1
+    }
+    b.len = len
+}
+
+/// The symbol whose code the bits start with, if it's too long for `fast`, and its length. 0 if
+/// there's no such code.
+@cold @overflow(wrap)
+priv fn Block.find_long(b: Block, code: u64, buffer: u64) -> (u64, u64) {
+    let base = code * 21
+    for len in FAST + 1..MAX_LEN + 1 {
+        let own = (buffer >> (64 - len)) - b.first_code[base + len].to_u64()
+        if own < b.codes[base + len].to_u64() {
+            return (b.symbols[code * MAX_SYMBOLS + b.first_symbol[base + len].to_u64() + own].to_u64(), len)
+        }
+    }
+    (0, 0)
+}
+
+/// Puts where the next byte is next to each byte. The sorted bytes are the last column of all
+/// rotations of the block in order, so the i-th 'a' there is the i-th rotation starting with one.
+@overflow(wrap)
+priv fn Block.unsort(mut b: Block, counts: [u32]) {
+    let starts: [u32; 256] = [0; 256]
+    let sum: u32 = 0
+    for i in 0u64..256 {
+        starts[i] = sum
+        sum += counts[i]
+    }
+    for i in 0..b.len {
+        let byte = (b.sorted[i] & 255).to_u64()
+        let place = starts[byte].to_u64()
+        starts[byte] += 1
+        b.sorted[place] = b.sorted[place] | (i.to_u32() << 8)
+    }
+}
+
+/// Writes the bytes in their order. Four equal ones in a row are followed by how many more there
+/// are.
+@overflow(wrap)
+priv fn Block.write(b: Block, mut out: Vec<u8>) fails { Corrupt } {
+    let to = out.len()
+    out.resize_u8(to + b.len, 0)
+    let at = (b.sorted[b.first] >> 8).to_u64()
+    let same: u64 = 0
+    let last: u32 = 256
+    for _ in 0..b.len {
+        let entry = b.sorted[at]
+        at = (entry >> 8).to_u64()
+        let byte = entry & 255
+        if same == 4 {
+            same = 0
+            last = 256
+            let more = byte.to_u64()
+            if more == 0 { continue }
+            let value = out[to - 1]
+            out.resize_u8(out.len() + more, 0)
+            for i in to..to + more { out[i] = value }
+            to += more
+            continue
+        }
+        same = if byte == last { same + 1 } else { 1 }
+        last = byte
+        out[to] = byte.to_u8()
+        to += 1
+    }
+    out.truncate(to)
+}
+
+/// The checksum of bytes, as bzip2 works it out.
+@overflow(wrap)
+priv fn checksum(bytes: [u8]) -> u32 {
+    let sum: u32 = 0xffff_ffff
+    for byte in bytes { sum = sum << 8 ^ CHECKSUMS[((sum >> 24) ^ byte.to_u32()).to_u64()] }
+    ~sum
+}
+
+/// What each byte does to a checksum.
+const CHECKSUMS: [u32; 256] = checksums()
+
+priv fn checksums() -> [u32; 256] {
+    let out: [u32; 256] = [0; 256]
+    for i in 0u64..256 {
+        let sum = i.to_u32() << 24
+        for _ in 0u64..8 { sum = if sum & 0x8000_0000 != 0 { sum << 1 ^ 0x04c1_1db7 } else { sum << 1 } }
+        out[i] = sum
+    }
+    out
+}

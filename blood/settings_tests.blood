@@ -1,0 +1,39 @@
+namespace vali.settings
+
+test "settings stay, in the form that the .NET version reads" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Fs.make_dir_all("/home/ada")?
+        assert read()?.folder is .None
+        write(Settings { folder: .Some("/big \"disk\""), parallelism: .Some(3) })?
+        assert std.sys.Fs.read_text(path())? == r#"{
+  "downloadDirectory": "/big \u0022disk\u0022",
+  "localhostDownloadDirectory": null,
+  "parallelism": 3
+}"#
+        let settings = read()?
+        assert settings.folder == .Some("/big \"disk\"")
+        assert settings.parallelism == .Some(3)
+        assert data_folder(settings) == "/big \"disk\"/Vali"
+        std.sys.Env.Test.set(FOLDER_VARIABLE, "/other")
+        assert data_folder(settings) == "/other/Vali"
+    }
+}
+
+test "the folder for all users goes before the user's own" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Fs.make_dir_all("/usr/share/Vali")?
+        assert path() == "/usr/share/Vali/application-settings.json"
+        assert data_folder(read()?) == "/usr/share/Vali"
+    }
+}
+
+test "damaged settings aren't taken for no settings" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/usr/share/Vali")?
+        std.sys.Fs.write(path(), std.bytes.of_str("{\"downloadDirectory\": "))?
+        let message = try { read()?; "" } catch { Invalid { message } => message }
+        assert message == "/usr/share/Vali/application-settings.json isn't valid JSON. Delete it and try again."
+    }
+}

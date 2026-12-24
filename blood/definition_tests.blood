@@ -1,0 +1,70 @@
+namespace vali.definition
+
+priv fn from_json(text: str) -> Definition fails { vali.json.Invalid, std.json.Bad } {
+    let bytes: [u8] = text
+    read(vali.json.parse(bytes)?)?
+}
+
+test "a definition is read" {
+    let d = from_json(r#"{
+        "countryCodes": ["AT", "de,ch"],
+        "distributionStrategy": {
+            "key": "FixedCountByMaxMinDistance",
+            "locationCountGoal": 1000,
+            "minMinDistance": 50, // metres
+        },
+        "subdivisionDistribution": {"AT": {"AT-9": 3, "AT-1": 1}},
+        "globalLocationFilter": "Year gte 2020",
+        "neighborFilters": [{"radius": 100, "expression": "Year eq 2020", "limit": 2, "bound": "gte"}],
+        "globalLocationPreferenceFilters": [{"expression": "*", "percentage": 40, "locationTag": "x"}],
+        "output": {"globalZoom": 1.5, "locationTags": ["Year"]},
+        "something": {"else": null},
+    }"#)?
+    assert d.country_codes.len() == 2
+    assert d.strategy.goal == 1000
+    assert d.strategy.min_min_distance == 50
+    assert d.strategy.density_tuning == 0.6
+    assert d.subdivision_distribution.get("AT")?.get("AT-9")? == 3
+    assert d.filters.map == "Year gte 2020"
+    assert d.neighbors[0] == NeighborFilter { radius: 100, expression: "Year eq 2020", limit: .Some(2), bound: "gte" }
+    assert d.preferences.map[0].percentage is .Some(40)
+    assert !d.preferences.map[0].fill
+    assert (d.output.zoom ?? 0.0) == 1.5
+    assert d.output.pitch is .None
+}
+
+test "names match in any case and null means unset" {
+    let d = from_json(r#"{"COUNTRYCODES": ["AT"], "globalLocationFilter": null, "enableDefaultLocationFilters": true}"#)?
+    assert d.country_codes[0] == "AT"
+    assert d.filters.map == ""
+    assert d.default_filters
+}
+
+test "mistakes say where they are" {
+    let cases: Vec<(str, str)> = [
+        (r#"[1]"#, "The JSON file must be an object.")
+        (r#"{"countryCodes": "AT"}"#, "countryCodes must be a list.")
+        (r#"{"countryCodes": ["AT", 3]}"#, "countryCodes[1] must be a string.")
+        (r#"{"distributionStrategy": {"locationCountGoal": 1.5}}"#, "distributionStrategy.locationCountGoal must be a whole number.")
+        (r#"{"countryDistribution": {"FR": "x"}}"#, "countryDistribution.FR must be a whole number.")
+        (r#"{"globalLocationPreferenceFilters": [{"fill": true}]}"#, "globalLocationPreferenceFilters[0] needs an 'expression'.")
+    ]
+    for (text, message) in cases {
+        let found = try { from_json(text)?; "" } catch {
+            vali.json.Invalid { message } => message
+            std.json.Bad { .. } => "bad JSON"
+        }
+        assert found == message
+    }
+}
+
+test "the most specific setting wins" {
+    let s: Scoped<str> = Scoped { map: "map" }
+    s.countries.insert("AT", "country")
+    let subdivisions: Map<str, str> = Map.new()
+    subdivisions.insert("AT-9", "subdivision")
+    s.subdivisions.insert("AT", move subdivisions)
+    assert s.pick("AT", "AT-9") == "subdivision"
+    assert s.pick("AT", "AT-1") == "country"
+    assert s.pick("DE", "DE-BY") == "map"
+}

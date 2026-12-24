@@ -1,0 +1,63 @@
+namespace vali.listing
+
+/// Why there's nothing to show.
+priv fn refusal(result: Result<str, Unknown>) -> str {
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "countries are listed with their shares" {
+    assert countries("SE, no,DK", "aiw", false)? == """
+    {
+       "countryDistribution": {
+          "DK": 500,
+          "NO": 1410,
+          "SE": 1700
+       }
+    }
+
+    """
+    assert countries("AS,PN", "", true)? == """
+    ┌──────────────┬────────────────┬────────┐
+    │ Country code │ Name           │ Weight │
+    ├──────────────┼────────────────┼────────┤
+    │ AS           │ American Samoa │ 50     │
+    │ PN           │ Pitcairn       │ 6      │
+    └──────────────┴────────────────┴────────┘
+
+    """
+}
+
+test "the regions of a country are listed with their shares" {
+    let json = subdivisions("LI", false)?
+    assert json.starts_with("{\n   \"LI\": {\n      \"LI-01\": 1,\n      \"LI-02\": 3,\n")
+    assert json.ends_with("      \"LI-11\": 4\n   }\n}\n")
+    assert subdivisions("li", true)?.contains("│ LI-07 │ Schaan       │ 5      │\n")
+}
+
+test "the shares of a country's regions can be worked out from their data" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.create_dir("/data")?
+        std.sys.Fs.create_dir("/data/LI")?
+        // In Balzers the locations are 1.1 km apart at most, and here they're all over 3 km apart.
+        let far: [vali.samples.Place; 3] = [
+            vali.samples.Place { node: 1, lat: 47.10, lng: 9.51, year: 2022, buildings: 0 }
+            vali.samples.Place { node: 2, lat: 47.13, lng: 9.51, year: 2022, buildings: 0 }
+            vali.samples.Place { node: 3, lat: 47.16, lng: 9.51, year: 2022, buildings: 0 }
+        ]
+        for code in vali.store.regions(vali.data.subdivisions(), "LI") {
+            std.sys.Fs.write(vali.store.file("/data", "LI", code), vali.samples.data_file(code, if code == "LI-07" { far } else { vali.samples.BALZERS }))?
+        }
+        let text = shares("LI", "/data")?
+        assert text.starts_with("LI\nLI-01 | 1 | Balzers\nLI-02 | 1 | ")
+        assert text.contains("\nLI-07 | 3 | Schaan\n") && text.ends_with("\n") && text.trim().split("\n").len() == 12
+        assert refusal(try shares("AD", "/data")) == "/data/AD/AD+AD-02.bin can't be read."
+    }
+}
+
+test "what isn't there is named" {
+    assert refusal(try countries("SE", "nope", false)) == "Unknown distribution nope."
+    assert refusal(try subdivisions("QQ", false)) == "There are no subdivisions for QQ."
+}

@@ -1,0 +1,82 @@
+/// Choices that stay from one run to the next, and where the data is because of them. The .NET
+/// version has them in the same file.
+namespace vali.settings
+
+/// The environment variable that says where the data is, whatever the settings do.
+pub const FOLDER_VARIABLE: str = "VALI_DOWNLOAD_FOLDER"
+
+/// The settings can't be used.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+pub struct Settings {
+    /// The folder with the `Vali` folder in it, where the data is.
+    pub folder: Option<str> = .None
+    /// The same for the .NET version's own developers. It's only kept.
+    local_folder: Option<str> = .None
+    /// How many countries or regions are worked on at once, if not as many as there are processors.
+    pub parallelism: Option<i32> = .None
+}
+
+/// The file with the settings.
+pub fn path() -> str needs { std.sys.Fs, std.sys.Env } { "${home()}/application-settings.json" }
+
+/// Vali's own folder: the one for all users if there is one, or else the user's.
+priv fn home() -> str needs { std.sys.Fs, std.sys.Env } {
+    let shared: Option<bool> = try std.sys.Fs.exists("/usr/share/Vali")
+    if shared ?? false { return "/usr/share/Vali" }
+    "${std.sys.Env.var_non_empty("HOME") ?? ""}/Vali"
+}
+
+pub fn read() -> Settings needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let path = path()
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    if !(found ?? false) { return Settings {} }
+    let value = try { vali.json.parse(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { .. } => fail Invalid { message: "$path can't be read." }
+        std.json.Bad { .. } => fail Invalid { message: "$path isn't valid JSON. Delete it and try again." }
+    }
+    let settings = Settings { folder: text(value, "downloadDirectory"), local_folder: text(value, "localhostDownloadDirectory") }
+    if vali.json.property(value, "parallelism") is .Some(number) {
+        if number.as_i64() is .Some(n) { settings.parallelism = .Some(std.num.max(1i64, std.num.min(n, 100i64)).to_i32()) }
+    }
+    settings
+}
+
+priv fn text(value: std.json.Value, name: str) -> Option<str> {
+    let .Some(found) = vali.json.property(value, name) else { return .None }
+    let .Some(text) = found.as_str() else { return .None }
+    if text == "" { .None } else { .Some(text.clone()) }
+}
+
+pub fn write(s: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let folder = home()
+    let _: Option<()> = try std.sys.Fs.create_dir(folder)
+    std.sys.Fs.write_atomic("$folder/application-settings.json", s.json())?
+}
+
+pub fn Settings.json(s: Settings) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"downloadDirectory\": ")
+    push_text(mut out, s.folder)
+    out.push_str(",\n  \"localhostDownloadDirectory\": ")
+    push_text(mut out, s.local_folder)
+    out.push_str(",\n  \"parallelism\": ${if s.parallelism is .Some(n) { "$n" } else { "null" }}\n}")
+    out.to_str() ?? ""
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: Option<str>) {
+    match text {
+        .Some(t) => vali.text.push_json_str(mut out, t)
+        .None => out.push_str("null")
+    }
+}
+
+/// The folder with a folder of data for each country: what the environment says, else the settings,
+/// else the .NET version's default.
+pub fn data_folder(s: Settings) -> str needs { std.sys.Env } {
+    let folder = std.sys.Env.var_non_empty(FOLDER_VARIABLE) ?? (s.folder.clone() ?? "/usr/share")
+    "$folder/Vali"
+}

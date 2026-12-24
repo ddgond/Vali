@@ -1,0 +1,10 @@
+/// The distances that map makers choose from.
+namespace vali.distances
+
+/// The distances in metres that locations can be kept apart, from near to far.
+pub const DISTANCES: [i32; 53] = [
+    25, 50, 75, 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500, 600, 700, 800, 900, 1000
+    1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3300, 3600, 3900, 4200, 4500, 5000, 6000, 7000
+    8000, 9000, 10000, 12500, 15000, 20000, 25000, 30000, 35000, 40000, 45000, 50000, 55000, 60000
+    65000, 70000, 75000
+]

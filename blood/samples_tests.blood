@@ -1,0 +1,80 @@
+/// Made-up data that tests of several commands share.
+namespace vali.samples
+
+@derive(Copy)
+pub struct Place {
+    pub node: u64
+    pub lat: f64
+    pub lng: f64
+    pub year: u64
+    pub buildings: u64
+}
+
+/// The second and the third are 11 metres apart.
+pub const BALZERS: [Place; 3] = [
+    Place { node: 30, lat: 47.05, lng: 9.5, year: 2021, buildings: 0 }
+    Place { node: 10, lat: 47.06, lng: 9.5, year: 2015, buildings: 7 }
+    Place { node: 20, lat: 47.0601, lng: 9.5, year: 2021, buildings: 0 }
+]
+
+pub const SCHAAN: [Place; 3] = [
+    Place { node: 50, lat: 47.16, lng: 9.51, year: 2022, buildings: 9 }
+    Place { node: 40, lat: 47.17, lng: 9.51, year: 2010, buildings: 9 }
+    Place { node: 60, lat: 47.18, lng: 9.51, year: 2023, buildings: 0 }
+]
+
+priv fn push_varint(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest > 127 {
+        out.push_byte((rest & 127 | 128).to_u8())
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn push_number(mut out: std.bytes.Bytes, field: u64, value: u64) {
+    push_varint(mut out, field << 3)
+    push_varint(mut out, value)
+}
+
+priv fn push_real(mut out: std.bytes.Bytes, field: u64, value: f64) {
+    push_varint(mut out, field << 3 | 1)
+    out.push_u64_le(std.f64.to_bits(value))
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, field: u64, content: [u8]) {
+    push_varint(mut out, field << 3 | 2)
+    push_varint(mut out, content.len())
+    out.push_bytes(content)
+}
+
+/// A subdivision's data file.
+pub fn data_file(subdivision: str, places: [Place]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in places {
+        let google = std.bytes.Bytes.new()
+        push_block(mut google, 1, "pano-${p.node}")
+        push_real(mut google, 2, p.lat)
+        push_real(mut google, 3, p.lng)
+        push_real(mut google, 4, 90.0)
+        push_number(mut google, 7, p.year)
+        push_number(mut google, 9, 300)
+        push_number(mut google, 14, 8192)
+        let osm = std.bytes.Bytes.new()
+        push_number(mut osm, 3, p.buildings)
+        push_block(mut osm, 13, "asphalt")
+        push_number(mut osm, 16, 4)
+        let nominatim = std.bytes.Bytes.new()
+        push_block(mut nominatim, 1, "LI")
+        push_block(mut nominatim, 2, subdivision)
+        let record = std.bytes.Bytes.new()
+        push_number(mut record, 1, p.node)
+        push_real(mut record, 2, p.lat)
+        push_real(mut record, 3, p.lng)
+        push_block(mut record, 4, google)
+        push_block(mut record, 5, osm)
+        push_block(mut record, 6, nominatim)
+        push_block(mut out, 1, record)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

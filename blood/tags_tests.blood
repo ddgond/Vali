@@ -1,0 +1,45 @@
+namespace vali.tags
+
+/// The tags of a location in Vienna that has these numbers.
+priv fn tags(names: Vec<str>, values: [(vali.table.Field, i32)]) -> str {
+    let l = vali.table.Location { country: "AT", subdivision: "AT-9", surface: "asphalt", ways: "5|7" }
+    for (field, value) in values { l.numbers[field.index()] = value }
+    std.text.join(read(names).of(l), " ")
+}
+
+test "tags with a name or a number" {
+    assert tags(["CountryCode", "SubdivisionCode", "Surface", "WayId", "PanoramaCount"], []) == "AT AT-9 asphalt WayId-5|7 PanoramaCount-1"
+    assert tags(["Year", "Month", "YearMonth"], [(.Year, 2021), (.Month, 7)]) == "2021 7 2021-07"
+    assert tags(["IsScout", "IsResidential", "ArrowCount"], [(.IsResidential, 1), (.ArrowCount, 2)]) == "IsScout-No IsResidential-Yes ArrowCount-2"
+    assert tags(["Buildings200", "Heading"], [(.Buildings200, 3), (.Heading, 90)]) == "Buildings200-3 Heading-90"
+}
+
+test "tags with a range" {
+    assert tags(["Elevation", "Elevation100", "Year-5", "Buildings100-10"], [(.Elevation, 173), (.Year, 2021), (.Buildings100, 7)]) == "173 Elevation[ 100- 199]m Year[2020-2024] Buildings100[   0-   9]"
+}
+
+test "a dash before the size of an elevation range changes nothing" {
+    assert tags(["Elevation-500"], [(.Elevation, 2275)]) == "Elevation[2000-2499]m"
+}
+
+test "some tags need more than Google knows" {
+    assert not_from_google(["Year", "Year-5", "Elevation-500", "Season", "IsScout", "Subdivision", "PanoramaCount", "CountryCode"]) == []
+    assert not_from_google(["County", "Year", "Buildings200", "WayId", "Nope"]) == ["County", "Buildings200", "WayId", "Nope"]
+}
+
+test "every road type of a location is a tag" {
+    let both: i32 = 1 | 1 << 3
+    assert tags(["HighwayType"], [(.HighwayType, both)]) == "${vali.expr.ROADS[0]} ${vali.expr.ROADS[3]}"
+    assert tags(["HighwayType"], []) == ""
+}
+
+test "seasons are the other way round in the south" {
+    assert season("AT", 1) == "Winter" && season("AT", 12) == "Winter" && season("AT", 4) == "Spring" && season("AT", 9) == "Autumn"
+    assert season("AU", 1) == "Summer" && season("AU", 7) == "Winter"
+    assert season("AT", 0) == ""
+}
+
+test "what's missing or unknown is left out" {
+    assert tags(["Elevation", "DescriptionLength", "ClosestCoast"], [(.Elevation, vali.table.NONE), (.DescriptionLength, vali.table.NONE), (.ClosestCoast, vali.table.NONE)]) == "DescriptionLength-null"
+    assert tags(["Nope", "", "County", "Year-0", "Year-x"], []) == ""
+}

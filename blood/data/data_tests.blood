@@ -1,0 +1,65 @@
+namespace vali.data
+
+/// The names `map_weights` knows.
+const MAP_NAMES: [str; 13] = [
+    "aarw"
+    "aaw"
+    "acw"
+    "abw"
+    "aiw"
+    "proworld"
+    "aow"
+    "rainboltworld"
+    "geotime"
+    "lerg"
+    "amw"
+    "yellowbelly"
+    "5kable"
+]
+
+test "every map's weights are read" {
+    assert map_weights("").len() == 136
+    assert map_weights("ACW").len() == 136
+    assert map_weights("lerg").len() == 32
+    assert map_weights("nobody knows this one").is_empty()
+    for name in MAP_NAMES {
+        for w in map_weights(name) {
+            assert w.code.len() == 2
+            assert w.weight >= 0
+        }
+    }
+    let first = map_weights("aaw")
+    assert first[0] == Weight { code: "AL", weight: 35 }
+}
+
+test "continents have countries" {
+    let .Some(europe) = continent_weights("europe") else { fail std.NotFound {} }
+    assert europe.len() == 50
+    assert europe[0] == Weight { code: "AD", weight: 287 }
+    assert continent_weights("atlantis") is .None
+}
+
+test "every country's regions are read" {
+    let all = subdivisions()
+    assert all.len() == 128
+    let total: u64 = 0
+    all.for_each { country, regions =>
+        assert country.len() == 2
+        total += regions.len()
+    }
+    assert total == 2300
+    let .Some(austria) = all.get_view("AT") else { fail std.NotFound {} }
+    assert austria.len() == 9
+    let .Some(cw) = all.get_view("CW") else { fail std.NotFound {} }
+    assert cw[0].code == "NL-CW"
+}
+
+test "countries have names" {
+    assert countries().len() == 250
+    assert country_name("CI") == "Côte d'Ivoire"
+    assert country_name("BQ") == "Bonaire, Sint Eustatius and Saba"
+    assert country_name("??") == ""
+    assert left_hand_traffic().len() == 65
+    assert is_southern("AU")
+    assert !is_southern("AT")
+}

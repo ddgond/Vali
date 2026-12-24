@@ -1,0 +1,145 @@
+/// Keeping only those locations of a list that are far enough apart.
+namespace vali.spacing
+
+/// Half of the way around the Earth, in metres. No two places are farther apart.
+pub const FURTHEST: i64 = 20037508
+
+/// Why there's no new list.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+pub struct Options {
+    /// The map or the list of locations.
+    pub file: str
+    /// How far apart locations must be, in metres.
+    pub distance: i64
+    /// The new list. By default it's next to the old one, with `-locations` in its name.
+    pub output: Option<str> = .None
+    pub overwrite: bool = false
+    /// Whether earlier locations go before later ones, instead of a random order.
+    pub deterministic: bool = false
+}
+
+/// Locations and how each is written.
+priv struct List {
+    points: vali.distribute.Points = vali.distribute.Points {}
+    json: Vec<str> = []
+}
+
+/// Writes the list, and says how it went.
+pub fn run(o: Options) -> str needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    if o.distance < 1 || o.distance > FURTHEST { fail Failed { message: "The distance must be from 1 to ${vali.text.thousands(FURTHEST)} metres." } }
+    let output = output_path(o.file, o.output.clone())
+    let exists: Option<bool> = try std.sys.Fs.exists(output)
+    if (exists ?? false) && !o.overwrite { fail Failed { message: "$output already exists. Add --overwrite to replace it." } }
+    let bytes = try { std.sys.Fs.read(o.file)? } catch { std.sys.IoError { .. } => fail Failed { message: "${o.file} can't be read." } }
+    let list = if o.file.ends_with(".csv") { read_csv(o.file, bytes)? } else { read_json(o.file, bytes)? }
+
+    let order: Vec<u32> = Vec.from_fn(list.json.len()) { i => i.to_u32() }
+    if !o.deterministic {
+        let seed: Option<u64> = try std.rand.below(std.u64.MAX)
+        order = vali.distribute.random_order(list.json.len(), [], mut std.rand.seeded(seed ?? 0))
+    }
+    let kept = [order[i.to_u64()] for i in vali.distribute.place_evenly(list.points.select(order), o.distance.to_i32())]
+    kept.sort_unstable()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..kept.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(list.json[kept[i].to_u64()])
+    }
+    out.push_byte(']')
+    try { std.sys.Fs.write_atomic(output, out)? } catch { std.sys.IoError { .. } => fail Failed { message: "$output can't be written." } }
+    "Kept ${vali.text.thousands(kept.len().to_i64())} of ${vali.text.thousands(list.json.len().to_i64())} locations. Saved to $output"
+}
+
+/// Where the new list goes. A name without a folder is for one next to the old list.
+priv fn output_path(file: str, wanted: Option<str>) -> str {
+    let slash: Option<u64> = try file.rfind("/")
+    let folder = if slash is .Some(at) { file[..at + 1].clone() } else { "" }
+    let .Some(name) = wanted else {
+        let own = file[folder.len()..].clone()
+        let dot: Option<u64> = try own.rfind(".")
+        let stem = match dot {
+            .Some(at) if at > 0 => own[..at].clone()
+            _ => own.clone()
+        }
+        return "$folder$stem-locations.json"
+    }
+    let path = if name.ends_with(".json") { name.clone() } else { "$name.json" }
+    if path.contains("/") { path } else { "$folder$path" }
+}
+
+priv fn read_csv(file: str, bytes: [u8]) -> List fails { Failed } {
+    let places = try { vali.places.read(file, bytes)? } catch { vali.places.Invalid { message } => fail Failed { message: "$file can't be used. $message" } }
+    let list = List {}
+    for i in 0..places.len() {
+        let json = std.bytes.Bytes.new()
+        json.push_str("{\"lat\":")
+        vali.text.push_double(mut json, places.lat[i])
+        json.push_str(",\"lng\":")
+        vali.text.push_double(mut json, places.lng[i])
+        json.push_str(",\"heading\":0}")
+        list.points.push(places.lat[i], places.lng[i])
+        list.json.push(json.to_str() ?? "")
+    }
+    list
+}
+
+/// Reads a list, or a map with a list in it. Everything that a location has is kept.
+priv fn read_json(file: str, bytes: [u8]) -> List fails { Failed } {
+    let list = List {}
+    try {
+        let p = std.json.Pull.new(bytes)
+        if p.peek_kind()? == .Array {
+            read_list(mut p, mut list)?
+        } else {
+            p.enter_object()?
+            while true {
+                let .Some(key) = p.next_field_key()? else { break }
+                if std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(key), "customCoordinates") { read_list(mut p, mut list)? } else { p.skip_value()? }
+            }
+        }
+    } catch {
+        std.json.Bad { at, expected, .. } => fail Failed { message: "$file can't be used. Expected $expected at byte $at." }
+    }
+    list
+}
+
+priv fn read_list(mut p: std.json.Pull, mut list: List) fails { std.json.Bad } {
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let raw = p.read_raw()?
+        let (lat, lng) = position(raw)?
+        // Without a position it isn't on the map.
+        if lat is .Some(lat) {
+            if lng is .Some(lng) {
+                list.points.push(lat, lng)
+                list.json.push(vali.json.compact(raw))
+            }
+        }
+    }
+}
+
+priv fn position(json: [u8]) -> (Option<f64>, Option<f64>) fails { std.json.Bad } {
+    let p = std.json.Pull.new(json)
+    let lat: Option<f64> = .None
+    let lng: Option<f64> = .None
+    p.enter_object()?
+    while true {
+        let .Some(raw) = p.next_field_key()? else { break }
+        let key = std.text.from_utf8_lossy(raw)
+        if p.peek_kind()? == .Null {
+            p.skip_value()?
+        } else if std.text.eq_ignore_ascii_case(key, "lat") {
+            lat = .Some(p.read_f64()?)
+        } else if std.text.eq_ignore_ascii_case(key, "lng") {
+            lng = .Some(p.read_f64()?)
+        } else {
+            p.skip_value()?
+        }
+    }
+    (lat, lng)
+}

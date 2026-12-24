@@ -1,0 +1,104 @@
+/// Panoramas that were looked up.
+namespace vali.panos
+
+pub struct Pano {
+    pub id: str = ""
+    pub lat: f64 = 0.0
+    pub lng: f64 = 0.0
+    /// The code of its country, if that's known.
+    pub country: str = ""
+    /// The name of its subdivision, as far as Google describes it.
+    pub subdivision: str = ""
+    pub year: i32 = 0
+    pub month: i32 = 0
+    /// Which way to face, to two decimals.
+    pub heading: f64 = 0.0
+    pub driving_direction: i32 = 0
+    pub arrows: i32 = 0
+    pub elevation: i32 = 0
+    pub description_length: i32 = 0
+    pub is_scout: bool = false
+    pub height: i32 = 0
+    /// How many panoramas there are at the place, with this one.
+    pub count: i32 = 1
+    /// The panoramas that its arrows lead to, if they were asked for.
+    pub links: Vec<Link> = []
+}
+
+/// Puts what's known about a panorama into a location.
+pub fn Pano.put_into(p: Pano, mut l: vali.table.Location) {
+    l.pano_id = p.id.clone()
+    l.lat = p.lat
+    l.lng = p.lng
+    l.subdivision_name = p.subdivision.clone()
+    l.panoramas = p.count
+    l.set(.Year, p.year)
+    l.set(.Month, p.month)
+    l.set(.Heading, p.heading.round_ties_even().to_i32())
+    l.set(.DrivingDirectionAngle, p.driving_direction)
+    l.set(.ArrowCount, p.arrows)
+    l.set(.Elevation, p.elevation)
+    l.set(.DescriptionLength, p.description_length)
+    l.set(.IsScout, if p.is_scout { 1 } else { 0 })
+    l.set(.ResolutionHeight, p.height)
+}
+
+pub struct Link {
+    pub id: str
+    pub lat: f64
+    pub lng: f64
+}
+
+/// A condition about panoramas, such as `year gte 2020 and countryCode neq 'US'`.
+pub struct Condition {
+    program: vali.expr.Program
+    schema: vali.table.Schema
+    /// The one panorama that it's worked out for.
+    table: vali.table.Table
+}
+
+/// Reads a condition. An empty one always holds.
+pub fn Condition.read(source: str) -> Condition fails { vali.expr.Invalid } {
+    let schema = vali.table.Schema { is_about_panos: true }
+    let program = vali.expr.filter(if source == "" { "*" } else { source }, mut schema, false)?
+    let table = vali.table.Table.new(schema)
+    table.ints = Vec.filled(schema.ints.len(), 0)
+    table.reals = Vec.filled(schema.reals.len(), 0.0)
+    Condition { program, schema, table }
+}
+
+/// Whether the condition only uses these properties.
+pub fn Condition.uses_only(c: Condition, fields: [vali.table.PanoField]) -> bool {
+    let all: Vec<vali.table.Source> = []
+    all.append_copy(c.schema.ints)
+    all.append_copy(c.schema.reals)
+    all.all({ source => fields.any({ field => source == .Pano(field) }) })
+}
+
+pub fn Condition.holds(mut c: Condition, p: Pano) -> bool {
+    for i in 0..c.schema.ints.len() {
+        let .Pano(field) = c.schema.ints[i] else { continue }
+        c.table.ints[i] = match field {
+            .CountryCode => c.table.texts.id(p.country)
+            .Subdivision => if p.subdivision == "" { vali.table.NONE } else { c.table.texts.id(p.subdivision) }
+            .ArrowCount => p.arrows
+            .DescriptionLength => p.description_length
+            .DrivingDirectionAngle => p.driving_direction
+            .Month => p.month
+            .Year => p.year
+            .IsScout => if p.is_scout { 1 } else { 0 }
+            .ResolutionHeight => p.height
+            .PanoramaCount => p.count
+            .Elevation => p.elevation
+            .Lat | .Lng | .Heading => 0
+        }
+    }
+    for i in 0..c.schema.reals.len() {
+        c.table.reals[i] = match c.schema.reals[i] {
+            .Pano(.Lat) => p.lat
+            .Pano(.Lng) => p.lng
+            _ => p.heading
+        }
+    }
+    c.program.accepts(c.table, 0, 0)
+}

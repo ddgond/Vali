@@ -1,0 +1,306 @@
+namespace vali.expr
+
+/// A table with one location: a paved residential road in Vienna in July 2021, with no coast near.
+priv fn vienna(s: vali.table.Schema) -> vali.table.Table {
+    let t = vali.table.Table.new(s)
+    t.nodes.push(1)
+    t.lat.push(48.2)
+    t.lng.push(16.4)
+    t.at.push(0)
+    for source in s.ints {
+        let value: i32 = match source {
+            .Property(.Year) => 2021
+            .Property(.Month) => 7
+            .Property(.Surface) => t.texts.id(b"asphalt")
+            .Property(.CountryCode) => t.texts.id(b"AT")
+            .Property(.SubdivisionCode) => t.texts.id(b"AT-9")
+            .Property(.County) => vali.table.NONE
+            .Property(.ClosestCoast) => vali.table.NONE
+            .Property(.ClosestRiver) => 975
+            .Property(.HighwayType) => 2048 + 4
+            .Property(.HighwayTypeCount) => 2
+            .Property(.IsResidential) => 1
+            .Property(.DrivingDirectionAngle) => 300
+            .Property(.Elevation) => -3
+            .ExternalText(_) => t.texts.id(b"42.5")
+            _ => 0
+        }
+        t.ints.push(value)
+    }
+    for source in s.reals {
+        let value: f64 = match source {
+            .Property(.Lat) => 48.2
+            .Property(.Lng) => 16.4
+            .ExternalNumber(_) => 42.5
+            _ => 0.0
+        }
+        t.reals.push(value)
+    }
+    t
+}
+
+/// Whether the filter accepts the location above.
+priv fn accepts(source: str) -> bool fails { Invalid } {
+    let s = vali.table.Schema {}
+    let p = filter(source, mut s, true)?
+    let t = vienna(s)
+    let rows: Vec<u32> = [0]
+    let direct = p.accepts(t, 0, 0)
+    if !source.contains("current:") {
+        p.select(t, mut rows)
+        assert direct == (rows.len() == 1)
+    }
+    direct
+}
+
+/// The message for a filter that can't be used.
+priv fn refusal(source: str) -> str {
+    let s = vali.table.Schema {}
+    try { filter(source, mut s, false)?; "" } catch { Invalid { message } => message }
+}
+
+priv fn heading(source: str) -> i32 fails { Invalid } {
+    let s = vali.table.Schema {}
+    let p = number(source, mut s)?
+    p.number(vienna(s), 0)
+}
+
+test "texts are in .NET's order" {
+    assert accepts("Surface lt 'Asphalt' and Surface gt 'ASPHAL'")?
+    assert accepts("Surface gt 'asph' and Surface lte 'asphalt' and Surface lt 'b'")?
+    assert accepts("SubdivisionCode gte 'AT-9' and 'AT-8' lt SubdivisionCode")?
+    assert !accepts("SubdivisionCode gt 'AT-9'")?
+    // A missing text comes before all others.
+    assert accepts("County lt 'a' and Surface gt County and County lte County")?
+    assert !accepts("County gte ''")?
+}
+
+test "texts can be joined" {
+    assert accepts("CountryCode + '-9' eq SubdivisionCode")?
+    assert accepts("Surface + '/' + Year eq 'asphalt/2021'")?
+    assert accepts("Year + Month + 'x' eq '2028x' and 'x' + Year + Month eq 'x20217'")?
+    assert accepts("Lat + '' eq '48.2' and IsResidential + '' eq 'True'")?
+    assert accepts("SubdivisionCode + County eq 'AT-9' and SubdivisionCode + null in ['AT-8', 'AT-9']")?
+    assert accepts("County + '' neq County and County + '' neq null")?
+    assert accepts("external:height + 1 eq '42.51'")?
+    assert accepts("Surface + Year lt Surface + current:Month")?
+}
+
+test "comparisons" {
+    assert accepts("Year eq 2021")?
+    assert accepts("Year neq 2020")?
+    assert accepts("Year gte 2021 and Year lte 2021")?
+    assert !accepts("Year gt 2021")?
+    assert !accepts("Year lt 2021")?
+    assert accepts("2020 lt Year")?
+    assert !accepts("2022 lte Year")?
+    assert accepts("Lat gt 48.19 and Lat lt 48.21")?
+    assert accepts("Elevation eq -3")?
+    assert accepts("Elevation lt -2")?
+    assert accepts("Year EQ 2021 AND Month Gt 6")?
+    assert accepts("*")?
+}
+
+test "whole numbers against decimals" {
+    assert accepts("Year gt 2020.5")?
+    assert !accepts("Year gt 2021.0")?
+    assert accepts("Year gte 2021.0")?
+    assert !accepts("Year gte 2021.1")?
+    assert accepts("Year lt 2021.1")?
+    assert !accepts("Year lt 2021.0")?
+    assert accepts("Year lte 2021.9")?
+    assert accepts("Year eq 2021.0")?
+    assert !accepts("Year eq 2021.5")?
+    assert accepts("Year neq 2021.5")?
+    assert accepts("2021.5 gt Year")?
+}
+
+test "numbers too large for a column" {
+    assert accepts("Year lt 3000000000")?
+    assert !accepts("Year gt 3000000000")?
+    assert accepts("Year gt -3000000000")?
+    assert !accepts("Year eq 3000000000")?
+    assert accepts("Year neq 3000000000")?
+}
+
+test "missing values match nothing but neq" {
+    assert !accepts("ClosestCoast lt 100")?
+    assert !accepts("ClosestCoast gte 0")?
+    assert !accepts("ClosestCoast gt -100")?
+    assert accepts("ClosestCoast neq 5")?
+    assert accepts("ClosestCoast eq null")?
+    assert !accepts("ClosestRiver eq null")?
+    assert accepts("ClosestRiver neq null")?
+    assert !accepts("ClosestCoast + 5 lt 100")?
+    assert !accepts("ClosestCoast lt ClosestRiver")?
+    assert !accepts("ClosestCoast lt 10.5")?
+    assert accepts("County eq null and County neq 'x'")?
+    assert !accepts("Year eq null")?
+}
+
+test "numbers and flags can be written as texts" {
+    assert accepts("Year eq '2021' and Year gte '2015' and '2022' gt Year")?
+    assert accepts("Year in ['2019', '2021']")?
+    assert !accepts("Year neq '2021'")?
+    assert accepts("Lat gt '48.1'")?
+    assert accepts("IsResidential eq 'true' and IsScout neq 'True'")?
+    assert accepts("IsResidential neq null")?
+    assert !accepts("IsScout eq null")?
+    assert refusal("Year eq '2021.0'").contains("These can't be compared: a number and a text.")
+    assert refusal("IsScout eq 'yes'").contains("These can't be compared: true or false and a text.")
+}
+
+test "texts and flags" {
+    assert accepts("Surface eq 'asphalt'")?
+    assert !accepts("Surface eq 'Asphalt'")?
+    assert accepts("Surface neq 'gravel'")?
+    assert accepts("Surface in ['gravel', 'asphalt']")?
+    assert !accepts("Surface in ['gravel']")?
+    assert accepts("Year in [2019, 2021]")?
+    assert accepts("IsResidential")?
+    assert accepts("IsResidential eq true and IsScout eq false")?
+    assert !accepts("IsScout or IsScout")?
+    assert accepts("IsResidential neq IsScout")?
+    assert accepts("(Year gt 2020) eq IsResidential")?
+    assert accepts("CountryCode neq SubdivisionCode")?
+}
+
+test "road types" {
+    assert accepts("HighwayType eq 'Residential'")?
+    assert accepts("HighwayType eq 'primary'")?
+    assert !accepts("HighwayType eq 'Motorway'")?
+    assert accepts("HighwayType neq 'Motorway'")?
+    assert accepts("HighwayType in ['Motorway', 'Residential']")?
+    assert accepts("HighwayType eq 'Primary, Residential'")?
+    assert !accepts("HighwayType eq 'Primary, Motorway'")?
+    assert accepts("HighwayType eq 'Nonsense'")?
+    assert accepts("HighwayTypeCount eq 2")?
+    assert accepts("HighwayType eq current:HighwayType")?
+}
+
+test "arithmetic and precedence" {
+    assert accepts("Year - 2000 eq 21")?
+    assert accepts("Year eq 2000 + 7 * 3")?
+    assert accepts("Year modulo 4 eq 1")?
+    assert accepts("Year / 2 eq 1010")?
+    assert accepts("Year / 2.0 eq 1010.5")?
+    assert accepts("-Year lt 0")?
+    assert accepts("Year eq 1 or Year eq 2021 and Month eq 7")?
+    assert !accepts("(Year eq 2021 or Month eq 7) and Month eq 1")?
+    assert !accepts("Year / 0 eq 1")?
+    // Whole numbers have 32 bits and wrap around.
+    assert accepts("Year * 2000000 lt 0")?
+    assert accepts("Year * 3000000000 gt 0")?
+}
+
+test "external data" {
+    assert accepts("external:score eq '42.5'")?
+    assert accepts("external:score gt 42")?
+    assert accepts("42 lt external:score")?
+    assert !accepts("external:score lt 42")?
+    assert accepts("external:score in ['1', '42.5']")?
+}
+
+test "headings" {
+    assert heading("DrivingDirectionAngle")? == 300
+    assert heading("DrivingDirectionAngle + 90")? == 390
+    assert heading("*")? == 0
+    let s = vali.table.Schema {}
+    assert (try number("Lat", mut s)).is_err()
+    assert (try number("Year eq 1", mut s)).is_err()
+}
+
+test "a filter splits into what needs the current location and what doesn't" {
+    let s = vali.table.Schema {}
+    let p = filter("Year eq current:Year and Month eq 7 and Surface eq 'x'", mut s, true)?
+    let (alone, compared) = p.split()
+    assert alone.terms.len() == 2
+    assert compared.terms.len() == 1
+}
+
+test "mistakes point at the problem" {
+    assert refusal("Google.Year eq 1") == "Error in expression at position 6:\n  Google.Year eq 1\n        ^\nUnexpected character '.'."
+    assert refusal("Yeer eq 1") == "Error in expression at position 0:\n  Yeer eq 1\n  ^^^^\nUnknown property 'Yeer'. Did you mean 'Year'?"
+    assert refusal("Surface eq 'x") == "Error in expression at position 11:\n  Surface eq 'x\n             ^^\nUnterminated string starting at position 11."
+    assert refusal("(Year eq 1").contains("Unmatched '(' at position 0.")
+    assert refusal("Year eq").contains("Unexpected end of expression.")
+    assert refusal("Year in 5").contains("Expected '[' after 'in' at position 8.")
+    assert refusal("Year in [Month]").contains("Expected a literal value in 'in' list at position 9.")
+    assert refusal("Year in [1").contains("Expected ']' to close 'in' list at position 10.")
+    assert refusal("Year eq 1 Month").contains("Unexpected token 'Month' at position 10.")
+    assert refusal("Year eq and").contains("Expected operand but found 'and' at position 8.")
+    assert refusal("current:Year eq 1").contains("Parent properties (current:) are not allowed in this context.")
+    assert refusal("Year").contains("A filter must be a condition")
+    assert refusal("Surface eq 5").contains("These can't be compared: a text and a number.")
+    assert refusal("Surface lt 5").contains("'lt' compares two numbers or two texts.")
+    assert refusal("Surface gt null").contains("'gt' compares two numbers or two texts.")
+    assert refusal("Surface - 'x' eq 'y'").contains("'-' only works on numbers.")
+    assert refusal("HighwayType + 'x' eq 'y'").contains("HighwayType can't be joined with a text.")
+    assert refusal("Year and Month eq 1").contains("Both sides of 'and' must be conditions.")
+}
+
+test "the closest name is the first with the fewest edits" {
+    let names = vali.table.Schema {}.names()
+    assert closest("roads", names) == "Roads0"
+    assert closest("COUNTRY", names) == "County"
+    assert closest("building100", names) == "Buildings100"
+}
+
+/// Many locations with random values, some of them missing.
+priv fn crowd(s: vali.table.Schema, n: u64) -> vali.table.Table {
+    let rng = std.rand.seeded(5)
+    let t = vali.table.Table.new(s)
+    for row in 0..n {
+        t.nodes.push(row.to_i64())
+        t.lat.push(40.0 + rng.unit())
+        t.lng.push(10.0 + rng.unit())
+        t.at.push(0)
+        for source in s.ints {
+            let small = rng.below(50).to_i32()
+            t.ints.push(match source {
+                .Property(.Year) => 1990 + small
+                .Property(.Surface) => small % 4
+                .Property(.IsResidential) => small % 2
+                .Property(.HighwayType) => small * 80
+                .Property(.Elevation) => if small < 10 { vali.table.NONE } else { small * 40 - 500 }
+                _ => small
+            })
+        }
+        for source in s.reals {
+            t.reals.push(match source {
+                .Property(.Lat) => t.lat[row]
+                .Property(.Lng) => t.lng[row]
+                _ => if rng.below(4) == 0 { std.f64.NAN } else { rng.below(30).to_f64() }
+            })
+        }
+    }
+    t
+}
+
+test "many rows at once get what each gets alone" {
+    for source in [
+        "Year gte 2015"
+        "Year neq 2015 and Elevation neq 300"
+        "Elevation lt 500 and (Surface eq 'asphalt' or Buildings100 gt 20)"
+        "(Year lt 2000 or Year gt 2030) or (Elevation eq null and IsResidential)"
+        "(Year lt 2000 and IsResidential) or (Year gt 2030 and (Surface eq 'gravel' or Surface eq null))"
+        "external:score gte 5 and external:score lt 21"
+        "external:score neq 7 or external:score eq 7"
+        "Lat gt 40.25 and Lng lte 10.75"
+        "Elevation + Buildings100 gt 700 or Elevation gt Year"
+        "HighwayType eq 'Residential' or HighwayType in ['Primary', 'Track']"
+        "Year in [2001, 2002, 2003] and Surface neq 'asphalt'"
+        "Buildings100 / 2 eq 5 or Buildings100 modulo 7 eq 3"
+    ] {
+        let s = vali.table.Schema {}
+        let p = filter(source, mut s, false)?
+        let t = crowd(s, 3000)
+        let all: Vec<u32> = Vec.from_fn(3000) { i => i.to_u32() }
+        let wanted: Vec<u32> = [row for row in all if p.accepts(t, row.to_u64(), row.to_u64())]
+        assert !wanted.is_empty() && wanted.len() < 3000 || source.contains("or external:score eq 7")
+        let good = p.check(t, all)
+        assert [row for row in all if good[row.to_u64()]] == wanted
+        p.select(t, mut all)
+        assert all == wanted
+    }
+}

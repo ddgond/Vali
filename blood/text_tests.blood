@@ -1,0 +1,72 @@
+namespace vali.text
+
+priv fn double(x: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_double(mut b, x)
+    b.to_str() ?? "?"
+}
+
+priv fn json(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_json_str(mut b, s)
+    b.to_str() ?? "?"
+}
+
+/// What `json` should give: `~` in `pattern` stands for a backslash and a `u`.
+priv fn quoted(pattern: str) -> str {
+    let out: str = "\""
+    out.push(pattern.replace("~", "\\u"))
+    out.push("\"")
+    out
+}
+
+test "doubles are written like .NET writes them" {
+    assert double(48.156812) == "48.156812"
+    assert double(-0.5) == "-0.5"
+    assert double(123.0) == "123"
+    assert double(0.0) == "0"
+    assert double(-0.0) == "-0"
+    assert double(0.0001) == "0.0001"
+    assert double(0.00012345) == "0.00012345"
+    assert double(0.00001) == "1E-05"
+    assert double(-0.0000123) == "-1.23E-05"
+    assert double(1.5e-10) == "1.5E-10"
+    assert double(1e15) == "1E+15"
+    assert double(1.25e200) == "1.25E+200"
+    assert double(999999999999999.0) == "999999999999999"
+    assert double(16.377777777777776) == "16.377777777777776"
+}
+
+test "JSON strings use System.Text.Json's escapes" {
+    assert json("abc-_ 1") == quoted("abc-_ 1")
+    assert json("a+b&c") == quoted("a~002Bb~0026c")
+    assert json("Vorarlberg/Ö") == quoted("Vorarlberg/~00D6")
+    assert json("a\"b") == quoted("a~0022b")
+    assert json("a\\b\n") == quoted("a\\\\b\\n")
+    assert json("😀") == quoted("~D83D~DE00")
+}
+
+test "thousands and padding" {
+    assert thousands(0) == "0"
+    assert thousands(999) == "999"
+    assert thousands(1000) == "1,000"
+    assert thousands(-1234567) == "-1,234,567"
+    assert pad_left("ab", 4) == "  ab"
+    assert pad_right("Ö", 3) == "Ö  "
+}
+
+test "parse_int reads what int.TryParse reads" {
+    assert parse_int(" 12 ") is .Some(12)
+    assert parse_int("-7") is .Some(-7)
+    assert parse_int("+7") is .Some(7)
+    assert parse_int("+-7") is .None
+    assert parse_int("2147483648") is .None
+    assert parse_int("1.5") is .None
+    assert parse_int("") is .None
+}
+
+test "names are in .NET's order" {
+    let names: Vec<str> = ["b-1", "a1", "B-0", "a-1", "a 1", "a(1)", "A-10", "aa", "a", "eb", "ðb", "dz", "db", "áb", "A", "ß", "sr", "st", "æ", "ad", "af", "þ", "z", "ł", "lz", "m"]
+    names.sort_by { a, b => compare(a, b) }
+    assert names == ["a", "A", "a 1", "a-1", "A-10", "a(1)", "a1", "aa", "áb", "ad", "æ", "af", "B-0", "b-1", "db", "ðb", "dz", "eb", "ł", "lz", "m", "sr", "ß", "st", "z", "þ"]
+}

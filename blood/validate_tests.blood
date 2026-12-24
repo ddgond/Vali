@@ -1,0 +1,53 @@
+namespace vali.validate
+
+/// A definition with the fewest settings that make sense, and what's in `json` added.
+priv fn definition(json: str) -> vali.definition.Definition fails { vali.json.Invalid, std.json.Bad } {
+    let base = r#"{"countryCodes": ["AT"], "distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 100, "minMinDistance": 100}, "#
+    vali.defaults.apply(vali.definition.read(vali.json.parse("$base$json}")?)?)
+}
+
+/// What's wrong with the definition, or nothing.
+priv fn complaint(json: str) -> str needs { std.sys.Fs } {
+    try { check(definition(json)?)?; "" } catch {
+        Refused { message } => message
+        vali.json.Invalid { message } => message
+        std.json.Bad { .. } => "bad JSON"
+    }
+}
+
+test "a plain definition is fine" {
+    provide { std.sys.MemFs() } {
+        assert complaint("") == ""
+        assert complaint(r#""globalLocationFilter": "Year gte 2020""#) == ""
+    }
+}
+
+test "mistakes are refused" {
+    provide { std.sys.MemFs() } {
+        assert complaint(r#""countryCodes": ["AT", "XX"]"#).contains("Invalid country code(s). Split multiple with ,\nXX")
+        assert complaint(r#""countryDistribution": {"DE": 5}"#).contains("all countries must be there. Add the following:\nAT")
+        assert complaint(r#""countryDistribution": {"AT": 1, "DE": 5}"#).contains("are not in 'countryCodes':\nDE")
+        assert complaint(r#""countryDistribution": {"AT": 0}"#).contains("no weight")
+        assert complaint(r#""subdivisionInclusions": {"AT": ["AT-99"]}"#).contains("Subdivision code AT-99 is not valid in subdivisionInclusions\nMust be one of AT-")
+        assert complaint(r#""globalLocationFilter": "Yeer eq 1""#).contains("Did you mean 'Year'?")
+        assert complaint(r#""globalLocationFilter": "current:Year eq 1""#).contains("not allowed in this context")
+        assert complaint(r#""namedExpressions": {"$new": "Year gt 2020"}"#).contains("must start with $$$$")
+        assert complaint(r#""namedExpressions": {"$$new": "Year gt 2020", "$$newer": "Year gt 2022"}"#).contains("must not overlap")
+        assert complaint(r#""globalLocationPreferenceFilters": [{"expression": "*", "percentage": 101}]"#).contains("between 1 and 100")
+        assert complaint(r#""globalLocationPreferenceFilters": [{"expression": "*", "percentage": 60}, {"expression": "*", "percentage": 60}]"#).contains("at most 100")
+        assert complaint(r#""neighborFilters": [{"radius": 100, "bound": "most"}]"#).contains("bound (\"most\")")
+        assert complaint(r#""neighborFilters": [{"radius": 100, "bound": "gte", "limit": 0}]"#).contains("does not have any effect")
+        assert complaint(r#""neighborFilters": [{"radius": 100, "bound": "gte"}]"#).contains("need a limit")
+        assert complaint(r#""proximityFilter": {"locationsPath": "/nowhere.json", "radius": 5}"#).contains("File /nowhere.json used in a proximityFilter does not exist.")
+        assert complaint(r#""geometryFilters": [{"filePath": "/nowhere.json"}]"#).contains("File /nowhere.json used in a geometryFilter does not exist.")
+        assert complaint(r#""output": {"globalHeadingExpression": "Lat"}"#).contains("must give a whole number")
+        assert complaint(r#""output": {"panoVerificationStrategy": "Newest"}"#) == ""
+        assert complaint(r#""output": {"panoVerificationStrategy": "Latest"}"#).contains("panoVerificationStrategy must be one of Newest, Random")
+        assert complaint(r#""output": {"panoVerificationStrategy": "Newest", "panoVerificationExpression": "Year gt 2020"}"#).contains("Did you mean 'year'?")
+        assert complaint(r#""output": {"panoVerificationParallelism": 0}"#).contains("must be at least 1")
+        assert complaint(r#""output": {"countryPanoVerificationPanning": {"AT": {"defaultPanning": "forward"}}}"#).contains("must be either indrivingdirection or")
+        assert complaint(r#""output": {"countryPanoVerificationPanning": {"AT": {"defaultPanning": "InDrivingDirection", "panningExpressions": [{"expression": "arrowCount eq 1", "panning": "AwayFromDrivingDirection"}]}}}"#).contains("can only use countryCode")
+        assert complaint(r#""distributionStrategy": {"key": "Best"}"#).contains("must be one of FixedCountByMaxMinDistance, ")
+        assert complaint(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 5, "minMinDistance": 60}"#).contains("minMinDistance must be one of 25, 50, ")
+    }
+}

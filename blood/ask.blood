@@ -1,0 +1,41 @@
+/// Asking whoever runs a command what it needs to know.
+namespace vali.ask
+
+/// There was no answer.
+@derive(Eq, Show)
+pub struct Silence {}
+
+/// What was typed, or piped in, beyond the answers so far.
+pub struct Input {
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Asks a question and returns the answer, or `usual` if it's empty.
+pub fn Input.ask(mut i: Input, question: str, usual: str) -> str needs { std.sys.Stdio } fails { Silence } {
+    let hint = if usual == "" { "" } else { " ($usual)" }
+    let _: Option<()> = try std.sys.Stdio.write_out("$question$hint: ")
+    let answer = i.line()?.trim()
+    if answer != "" { return answer }
+    if usual == "" { fail Silence {} }
+    usual.clone()
+}
+
+priv fn Input.line(mut i: Input) -> str needs { std.sys.Stdio } fails { Silence } {
+    while true {
+        let end = i.rest.view_of().find_byte(0, i.rest.len(), '\n')
+        if end < i.rest.len() {
+            let line = std.text.from_utf8_lossy(i.rest.view_range(0, end))
+            i.rest.consume(end + 1)
+            return line
+        }
+        let got: Option<u64> = try std.sys.Stdio.read_in_max(mut i.rest, 4096)
+        if (got ?? 0) == 0 {
+            // The last line needn't end like the others.
+            if i.rest.len() == 0 { fail Silence {} }
+            let line = std.text.from_utf8_lossy(i.rest)
+            i.rest.clear()
+            return line
+        }
+    }
+    ""
+}

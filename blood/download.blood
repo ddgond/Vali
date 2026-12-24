@@ -1,0 +1,403 @@
+/// Getting the data files from Vali's server, and keeping them up to date.
+namespace vali.download
+
+const SERVER: str = "https://vali-download.slashp.workers.dev"
+
+/// How often to try before giving up.
+const TRIES: i64 = 3
+
+/// Why the data can't be had.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+/// A file on the server.
+priv struct Remote {
+    /// Where it is, such as `FO/FO+Vágar region.zip`.
+    key: str
+    /// That without the folder and the ending. Updates start with a date: `2026-11-22-US+US-AL`.
+    name: str
+    uploaded: std.time.Timestamp
+    size: u64
+}
+
+/// A file that was downloaded before, and when it had been put on the server.
+priv struct Had {
+    name: str
+    uploaded: std.time.Timestamp
+}
+
+/// What there is to do for a region: a new file to get, updates to add to it, or both.
+priv struct Work {
+    /// The name of its file, such as `LI+LI-01`.
+    name: str
+    file: Option<Remote> = .None
+    updates: Vec<Remote> = []
+}
+
+/// Gets what's new or missing for these countries, or everything if `full`. With `updates`, regions
+/// that the server has updates for start again from their files.
+pub fn run(data: str, countries: Vec<str>, full: bool, updates: bool) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let listings = std.tasks.par_map_dynamic(countries, 1) { country =>
+        let result: Result<(Vec<Remote>, Vec<Remote>), Failed> = try both_lists(country)
+        result
+    }
+    let is_new = false
+    let i: u64 = 0
+    for listing in move listings {
+        match move listing {
+            .Err(e) => fail e
+            .Ok(found) => {
+                let (files, changes) = found
+                is_new = refresh(data, countries[i], files, changes, full, updates)? || is_new
+            }
+        }
+        i += 1
+    }
+    if !is_new { say("Everything is up to date.\n") }
+}
+
+/// Makes sure that a country has the files of these regions, without looking for newer ones.
+pub fn ensure(data: str, country: str, regions: Vec<str>) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let missing = [code.clone() for code in regions if !is_file(vali.store.file(data, country, code))]
+    if missing.is_empty() { return }
+    let files = list("list-countries", country)?
+    let work: Vec<Work> = []
+    for code in missing {
+        let name = "$country+$code"
+        let found = [f.clone() for f in files if f.name == name]
+        if found.is_empty() { fail Failed { message: "The server has no data for $code." } }
+        work.push(Work { name, file: .Some(found[0].clone()) })
+    }
+    let folder = "$data/$country"
+    do_all(folder, country, read_had(folder)?, work)?
+}
+
+priv fn both_lists(country: str) -> (Vec<Remote>, Vec<Remote>) needs { http.Client, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    (list("list-countries", country)?, list("list-country-updates", country)?)
+}
+
+/// The files that the server has for a country, by name.
+priv fn list(kind: str, country: str) -> Vec<Remote> needs { http.Client, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let path = "$kind/$country"
+    let value = try { vali.json.parse(fetch(path, Meter.silent())?)? } catch {
+        Failed { message } => fail Failed { message }
+        std.json.Bad { .. } => fail Failed { message: "The server's answer to $path isn't valid JSON." }
+    }
+    let out: Vec<Remote> = []
+    let .List { items } = value else { return out }
+    for i in 0..items.len() {
+        let item = items[i]
+        let key = text(item, "key")
+        let name = file_name(key)
+        // This also keeps out names that would lead somewhere else.
+        if !undated(name).starts_with("$country+") { continue }
+        let size = match vali.json.property(item, "size") {
+            .Some(n) => n.as_i64() ?? 0
+            .None => 0
+        }
+        out.push(Remote { key, name, uploaded: time(text(item, "uploaded")), size: std.num.max(size, 0i64).to_u64() })
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn text(value: std.json.Value, name: str) -> str {
+    let .Some(found) = vali.json.property(value, name) else { return "" }
+    (found.as_str() ?? "").clone()
+}
+
+/// The time that a text stands for, or a very old one if it's none.
+priv fn time(text: str) -> std.time.Timestamp {
+    let time: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text)
+    time ?? std.time.Timestamp { ns: 0 }
+}
+
+/// A path without its folder and ending.
+priv fn file_name(path: str) -> str {
+    let slash: Option<u64> = try path.rfind("/")
+    let name = path[(if slash is .Some(at) { at + 1 } else { 0 })..]
+    let dot: Option<u64> = try name.rfind(".")
+    name[..dot ?? name.len()].clone()
+}
+
+/// An update's name without its date, which is the name of the file that it's for.
+priv fn undated(name: str) -> str {
+    let bytes: [u8] = name
+    let start: u64 = 0
+    while start < bytes.len() && (bytes[start] == '-' || (bytes[start] >= '0' && bytes[start] <= '9')) { start += 1 }
+    name[start..].clone()
+}
+
+/// Brings a country up to date, and returns whether there was anything to do.
+priv fn refresh(data: str, country: str, files: Vec<Remote>, updates: Vec<Remote>, full: bool, from_files: bool) -> bool needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let folder = "$data/$country"
+    let had = read_had(folder)?
+    // No list at all says more about the server than about the files.
+    if !files.is_empty() { remove_gone(folder, files, mut had) }
+    let work: Vec<Work> = []
+    for f in files {
+        let changes = [u.clone() for u in updates if undated(u.name) == f.name]
+        if full || (from_files && !changes.is_empty()) || !is_current(had, f) || !is_file("$folder/${f.name}.bin") {
+            work.push(Work { name: f.name.clone(), file: .Some(f.clone()), updates: changes })
+        } else {
+            let changes = [u.clone() for u in changes if !is_current(had, u)]
+            if !changes.is_empty() { work.push(Work { name: f.name.clone(), updates: changes }) }
+        }
+    }
+    if work.is_empty() { return false }
+    do_all(folder, country, had, work)?
+    true
+}
+
+priv fn is_current(had: Vec<Had>, r: Remote) -> bool {
+    had.any({ h => h.name == r.name && h.uploaded.ns >= r.uploaded.ns })
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    found ?? false
+}
+
+/// Removes data files that the server no longer has: their regions have other files now.
+priv fn remove_gone(folder: str, files: Vec<Remote>, mut had: Vec<Had>) needs { std.sys.Fs } {
+    let names = [f.name.clone() for f in files]
+    for h in had {
+        if undated(h.name) == h.name && !names.contains(h.name) {
+            let _: Option<()> = try std.sys.Fs.remove("$folder/${h.name}.bin")
+        }
+    }
+    had.retain { h => names.contains(undated(h.name)) }
+}
+
+/// What was downloaded into a country's folder, according to the list there. The .NET version keeps
+/// the same list. Without one, what's there counts as put on the server when it was written.
+priv fn read_had(folder: str) -> Vec<Had> needs { std.sys.Fs } fails { Failed } {
+    let out: Vec<Had> = []
+    let path = "$folder/downloads.json"
+    if !is_file(path) {
+        let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+        for e in entries ?? [] {
+            if !e.name.ends_with(".bin") { continue }
+            let stat: Option<std.sys.Stat> = try std.sys.Fs.stat("$folder/${e.name}")
+            let written = if stat is .Some(s) { s.modified.ns } else { 0 }
+            out.push(Had { name: file_name(e.name), uploaded: std.time.Timestamp { ns: written - written % 1000000000 } })
+        }
+        return out
+    }
+    let value = try { vali.json.parse(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { .. } => fail Failed { message: "$path can't be read." }
+        std.json.Bad { .. } => fail Failed { message: "$path isn't valid JSON. Delete it and try again." }
+    }
+    let .Some(files) = vali.json.property(value, "files") else { return out }
+    let .List { items } = files else { return out }
+    for i in 0..items.len() { out.push(Had { name: text(items[i], "name"), uploaded: time(text(items[i], "lastWriteTimeUtc")) }) }
+    out
+}
+
+priv fn write_had(folder: str, had: Vec<Had>) needs { std.sys.Fs } fails { Failed } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"files\": [")
+    for i in 0..had.len() {
+        out.push_str(if i > 0 { ",\n    {\n      \"name\": " } else { "\n    {\n      \"name\": " })
+        vali.text.push_json_str(mut out, had[i].name)
+        out.push_str(",\n      \"lastWriteTimeUtc\": \"${std.time.format_rfc3339(had[i].uploaded)}\"\n    }")
+    }
+    out.push_str("\n  ]\n}")
+    let path = "$folder/downloads.json"
+    try { std.sys.Fs.write_atomic(path, out)? } catch { std.sys.IoError { .. } => fail unwritable(path) }
+}
+
+priv fn unwritable(path: str) -> Failed {
+    Failed { message: "$path can't be written. Choose another folder for the data with: vali set-download-folder" }
+}
+
+/// Does the work for several regions at once. Each is noted when it's done, so stopping halfway loses
+/// only what isn't.
+priv fn do_all(folder: str, country: str, move had: Vec<Had>, work: Vec<Work>) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    try { std.sys.Fs.make_dir_all(folder)? } catch { std.sys.IoError { .. } => fail unwritable(folder) }
+    let (files, size): (i64, u64) = (0, 0)
+    for w in work {
+        if w.file is .Some(f) {
+            files += 1
+            size += f.size
+        }
+        files += w.updates.len().to_i64()
+        for u in w.updates { size += u.size }
+    }
+    say("Downloading ${vali.data.country_name(country)}: ${vali.text.thousands(files)} ${if files == 1 { "file" } else { "files" }}, ${size_text(size)}\n")
+    let meter = Meter { total: size, is_shown: std.sys.Stdio.is_tty(1) }
+    let noted = std.sync.Mutex.new(move had)
+    let results = std.tasks.par_map_dynamic(work, 1) { w =>
+        let result: Result<(), Failed> = try do_one(folder, w, noted, meter)
+        // Without a connection, the others would only fail as well.
+        if result is .Err(_) { meter.gave_up.store(true, .Relaxed) }
+        result
+    }
+    let _ = std.sync.Mutex.into_inner(move noted)
+    if meter.is_shown { say("\r\x1b[K") }
+    for result in results {
+        if result is .Err(e) { fail e.clone() }
+    }
+}
+
+priv fn do_one(folder: str, w: Work, noted: std.sync.Mutex<Vec<Had>>, meter: Meter) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    if meter.gave_up.load(.Relaxed) { return }
+    let path = "$folder/${w.name}.bin"
+    if w.file is .Some(file) {
+        // The old file stays until the new one is complete.
+        let part = "$path.part"
+        try {
+            write_new(part, fetch("countries-v2/${file.key}", meter)?, file.key)?
+            for u in w.updates { append(part, fetch("country-updates-v2/${u.key}", meter)?, u.key)? }
+            std.sys.Fs.rename(part, path)?
+        } catch {
+            Failed { message } => {
+                let _: Option<()> = try std.sys.Fs.remove(part)
+                fail Failed { message }
+            }
+            std.sys.IoError { .. } => fail unwritable(path)
+        }
+    } else {
+        for u in w.updates { append(path, fetch("country-updates-v2/${u.key}", meter)?, u.key)? }
+    }
+    noted.with { had =>
+        if w.file is .Some(file) {
+            had.retain { h => undated(h.name) != w.name }
+            had.push(Had { name: file.name.clone(), uploaded: file.uploaded })
+        }
+        for u in w.updates {
+            had.retain { h => h.name != u.name }
+            had.push(Had { name: u.name.clone(), uploaded: u.uploaded })
+        }
+        write_had(folder, had)?
+    }
+}
+
+/// Unpacks a file from the server.
+priv fn write_new(path: str, packed: [u8], key: str) needs { std.sys.Fs } fails { Failed } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        vali.bzip2.decompress_to(packed) { bytes => std.sys.Fs.write_all(fd, bytes)? }?
+    } catch {
+        vali.bzip2.Corrupt { message } => fail Failed { message: "$key can't be unpacked. $message" }
+        std.sys.IoError { .. } => fail unwritable(path)
+    }
+}
+
+/// Unpacks an update and adds it to a file. Data files are lists that just go on.
+priv fn append(path: str, packed: [u8], key: str) needs { std.sys.Fs } fails { Failed } {
+    let update = try { vali.bzip2.decompress(packed)? } catch { vali.bzip2.Corrupt { message } => fail Failed { message: "$key can't be unpacked. $message" } }
+    try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let size = std.sys.Fs.size(fd)?
+        try { std.sys.Fs.write_all(fd, update)? } catch {
+            std.sys.IoError { .. } => {
+                // Half an update would make the whole file unusable.
+                std.sys.Fs.truncate(fd, size)?
+                fail unwritable(path)
+            }
+        }
+    } catch {
+        Failed { message } => fail Failed { message }
+        std.sys.IoError { .. } => fail unwritable(path)
+    }
+}
+
+/// Gets a file from the server that isn't about one region.
+pub fn whole(path: str) -> std.bytes.Bytes needs { http.Client, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let meter = Meter { is_shown: std.sys.Stdio.is_tty(1) }
+    let bytes = fetch(path, meter)?
+    if meter.is_shown { say("\r\x1b[K") }
+    bytes
+}
+
+/// Gets something from the server. After each failure it waits longer before it tries again.
+priv fn fetch(path: str, meter: Meter) -> std.bytes.Bytes needs { http.Client, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let problem = ""
+    for attempt in 1..=TRIES {
+        let result: Result<std.bytes.Bytes, Trouble> = try fetch_once(path, meter)
+        match move result {
+            .Ok(bytes) => return bytes
+            .Err(e) => {
+                problem = e.message.clone()
+                if !e.can_pass { break }
+            }
+        }
+        if attempt < TRIES { std.tasks.sleep(std.time.Duration { ns: attempt * 2000000000 }) ?? () }
+    }
+    fail Failed { message: "$path can't be downloaded. $problem" }
+}
+
+/// Why something didn't arrive.
+priv struct Trouble {
+    message: str
+    /// Whether it could work the next time.
+    can_pass: bool
+}
+
+priv fn fetch_once(path: str, meter: Meter) -> std.bytes.Bytes needs { http.Client, std.sys.Stdio } fails { Trouble } {
+    let out = std.bytes.Bytes.new()
+    // Some regions have names with spaces and accents.
+    let url = SERVER.clone()
+    for part in path.split("/") {
+        url.push("/")
+        std.enc.push_percent(mut url, part, .Component)
+    }
+    try {
+        // The time that a file may take depends on the connection, but it has to keep coming.
+        let request = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming()).with_max_response_bytes(4000000000)
+        let (status, headers, body) = http.Client.open(request)?.into_parts()
+        defer { http.Client.close_body(move body) ?? () }
+        if status != 200 { fail Trouble { message: "The server answered with status $status.", can_pass: status >= 500 || status == 429 } }
+        while true {
+            let chunk = http.Client.read_body(mut body, 1048576)?
+            out.push_bytes(chunk.data)
+            meter.add(chunk.data.len())
+            if chunk.done { break }
+        }
+    } catch {
+        Trouble { message, can_pass } => fail Trouble { message, can_pass }
+        e => {
+            // What arrived so far will come again.
+            meter.done.fetch_sub(out.len(), .Relaxed)
+            fail Trouble { message: e.describe(), can_pass: true }
+        }
+    }
+    out
+}
+
+/// Shows on a terminal how much has arrived.
+priv struct Meter {
+    total: u64 = 0
+    is_shown: bool = false
+    done: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// The last number that was shown.
+    shown: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    /// Whether something failed, which ends everything.
+    gave_up: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+}
+
+priv fn Meter.silent() -> Meter { Meter {} }
+
+priv fn Meter.add(m: Meter, bytes: u64) needs { std.sys.Stdio } {
+    let done = m.done.fetch_add(bytes, .Relaxed) + bytes
+    let megabytes = done / 1000000
+    if m.is_shown && m.shown.swap(megabytes, .Relaxed) != megabytes {
+        // The server doesn't say how large every file is.
+        let of_total = if m.total > 0 { " of ${size_text(m.total)}" } else { "" }
+        say("\r\x1b[K${size_text(done)}$of_total")
+    }
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1000000 { "${(bytes + 999) / 1000} kB" } else { "${vali.text.thousands((bytes / 1000000).to_i64())} MB" }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    // It's done all the same if nobody can read this.
+    std.sys.Stdio.write_out(text) ?? ()
+}

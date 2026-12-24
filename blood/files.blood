@@ -1,0 +1,155 @@
+/// The files that a map mentions besides the location data. Each is read once, before the work
+/// starts, and then shared by every region.
+namespace vali.files
+
+/// Why a file can't be used.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+pub struct Files {
+    /// Lists of locations by path.
+    pub places: Map<str, vali.places.Places> = Map.new()
+    /// Areas by path, or by their GeoJSON if they're built in.
+    pub areas: Map<str, vali.area.Area> = Map.new()
+    /// The keys of external data that the map's expressions mention.
+    pub keys: Vec<str> = []
+    /// The grid for each of those keys, if it has one.
+    grids: Vec<Option<vali.grid.Grid>> = []
+    /// The values for those keys, by country. What all countries share is under "".
+    values: Map<str, vali.external.Values> = Map.new()
+}
+
+pub fn load(d: vali.definition.Definition) -> Files needs { std.sys.Fs } fails { Invalid } {
+    let files = Files { keys: external_keys(d) }
+    load_places(mut files, d)?
+    load_areas(mut files, d)?
+    for key in files.keys {
+        if d.grids.get_view(key) is .Some(path) {
+            files.grids.push(.Some(read_grid(path)?))
+        } else {
+            files.grids.push(.None)
+        }
+    }
+    if !files.keys.is_empty() { load_values(mut files, d)? }
+    files
+}
+
+priv fn unusable(path: str, why: str) -> Invalid { Invalid { message: "$path can't be used. $why" } }
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail unusable(path, "It can't be read.") }
+}
+
+priv fn read_grid(path: str) -> vali.grid.Grid needs { std.sys.Fs } fails { Invalid } {
+    let bytes = read(path)?
+    try { vali.grid.read(bytes)? } catch { vali.grid.Invalid { message } => fail unusable(path, message) }
+}
+
+priv fn load_places(mut files: Files, d: vali.definition.Definition) needs { std.sys.Fs } fails { Invalid } {
+    let paths: Vec<str> = []
+    for path in d.used_locations {
+        // A map can list files that other maps are yet to make.
+        let found: Option<bool> = try std.sys.Fs.exists(path)
+        if found ?? false { paths.push(path.clone()) }
+    }
+    d.proximity.for_each { p => paths.push(p.path.clone()) }
+    d.preferences.for_each { preferences =>
+        for p in preferences { paths.push(p.proximity.path.clone()) }
+    }
+    for path in paths {
+        if path == "" || files.places.contains(path) { continue }
+        let bytes = read(path)?
+        let places = try { vali.places.read(path, bytes)? } catch { vali.places.Invalid { message } => fail unusable(path, message) }
+        files.places.insert(path.clone(), places)
+    }
+}
+
+/// What an area goes by in `Files.areas`.
+pub fn area_name(f: vali.definition.GeometryFilter) -> str { if f.built_in == "" { f.path.clone() } else { f.built_in.clone() } }
+
+priv fn load_areas(mut files: Files, d: vali.definition.Definition) needs { std.sys.Fs } fails { Invalid } {
+    let filters: Vec<vali.definition.GeometryFilter> = []
+    d.geometry.for_each { list => filters.append_move(list.clone()) }
+    d.preferences.for_each { preferences =>
+        for p in preferences { filters.append_move(p.geometry.clone()) }
+    }
+    for f in filters {
+        let name = area_name(f)
+        if files.areas.contains(name) { continue }
+        let area = try {
+            if f.built_in == "" { vali.area.read(read(f.path)?)? } else { vali.area.read(f.built_in)? }
+        } catch {
+            vali.area.Invalid { message } => fail unusable(f.path, message)
+            Invalid { message } => fail Invalid { message }
+        }
+        files.areas.insert(name, area)
+    }
+}
+
+priv fn load_values(mut files: Files, d: vali.definition.Definition) needs { std.sys.Fs } fails { Invalid } {
+    files.values.insert("", values(files.keys, d.external_data, [])?)
+    let countries = d.country_external_data.keys()
+    for country in countries {
+        let own = d.country_external_data.get_view(country) ?? continue
+        files.values.insert(country.clone(), values(files.keys, d.external_data, own.clone())?)
+    }
+}
+
+/// What the files that everyone shares say, and then a country's own.
+priv fn values(keys: Vec<str>, shared: Vec<str>, own: Vec<str>) -> vali.external.Values needs { std.sys.Fs } fails { Invalid } {
+    let out = vali.external.Values.new(keys)
+    let paths = shared.clone()
+    paths.append_move(own.clone())
+    for path in paths {
+        // Like the grids, this data is optional.
+        let found: Option<bool> = try std.sys.Fs.exists(path)
+        if !(found ?? false) { continue }
+        let json = read(path)?
+        try { out.add(json)?; () } catch { vali.external.Invalid { message } => fail unusable(path, message) }
+    }
+    out
+}
+
+/// The keys of external data that any expression about locations mentions.
+priv fn external_keys(d: vali.definition.Definition) -> Vec<str> {
+    let schema = vali.table.Schema {}
+    d.filters.for_each { filter => mention(mut schema, filter) }
+    d.probability.for_each { p =>
+        for o in p.overrides { mention(mut schema, o.expression) }
+    }
+    d.preferences.for_each { preferences =>
+        for p in preferences { mention(mut schema, p.expression) }
+    }
+    for n in vali.definition.all_neighbor_filters(d) { mention(mut schema, n.expression) }
+    schema.keys.clone()
+}
+
+priv fn mention(mut schema: vali.table.Schema, expression: str) {
+    if expression == "" { return }
+    let _: Option<vali.expr.Program> = try vali.expr.filter(expression, mut schema, true)
+}
+
+/// Fills in the columns of a table that external data and grids have the values for.
+pub fn Files.fill(files: Files, mut t: vali.table.Table, s: vali.table.Schema, country: str) {
+    if files.keys.is_empty() { return }
+    let values = files.values.get_view(country) ?? (files.values.get_view("") ?? return)
+    for c in 0..s.ints.len() {
+        if s.ints[c] is .ExternalText(key) {
+            for row in 0..t.len() {
+                t.ints[row * t.int_columns + c] = t.texts.id(values.text(t.nodes[row], key))
+            }
+        }
+    }
+    for c in 0..s.reals.len() {
+        if s.reals[c] is .ExternalNumber(key) {
+            for row in 0..t.len() {
+                t.reals[row * t.real_columns + c] = match values.number(t.nodes[row], key) {
+                    .Some(x) => x
+                    .None => if files.grids[key] is .Some(grid) { grid.sample(t.lat[row], t.lng[row]) } else { std.f64.NAN }
+                }
+            }
+        }
+    }
+}

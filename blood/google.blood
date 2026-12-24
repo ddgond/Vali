@@ -1,0 +1,602 @@
+/// Looks panoramas up at Google: which there are near a place, and how each was taken.
+namespace vali.google
+
+const SERVER: str = "https://maps.googleapis.com/$$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService"
+
+/// Which of the panoramas at a place to use.
+@derive(Copy, Eq, std.Enum)
+pub enum Strategy {
+    Newest
+    Random
+    RandomNotNewest
+    RandomAvoidNewest
+    RandomNotOldest
+    RandomAvoidOldest
+    SecondNewest
+    Oldest
+    SecondOldest
+    /// One from the months between `Options.from` and `Options.to`.
+    YearMonthPeriod
+}
+
+/// What came of a lookup.
+@derive(Copy, Eq, std.Enum)
+pub enum Verdict {
+    Valid
+    /// The panorama isn't Google's own.
+    Unofficial
+    MissingDescription
+    NoImages
+    /// It's from the first camera, whose pictures are small.
+    Gen1
+    /// Something went wrong, so asking again may help.
+    Error
+}
+
+const STRATEGIES: [str; 10] = ["Newest", "Random", "RandomNotNewest", "RandomAvoidNewest", "RandomNotOldest", "RandomAvoidOldest", "SecondNewest", "Oldest", "SecondOldest", "YearMonthPeriod"]
+
+/// The strategy with this name and, for `YearMonthPeriod`, the first and the last month, which come
+/// after the name.
+pub fn read_strategy(name: str) -> Option<(Strategy, i32, i32)> {
+    for i in 0..STRATEGIES.len() {
+        if name == STRATEGIES[i] && name != "YearMonthPeriod" { return .Some((Strategy.at(i) ?? .Newest, 0, 0)) }
+    }
+    // Vali's guide also leaves out the last word.
+    let months = name.replace("YearMonthPeriod", "").replace("YearMonth", "")
+    if !name.starts_with("YearMonth") || months.len() != 12 { return .None }
+    let from = read_month(months[..6]) ?? return .None
+    let to = read_month(months[6..]) ?? return .None
+    if from > to { return .None }
+    .Some((.YearMonthPeriod, from, to))
+}
+
+/// A month such as `202312`, counted from year 0.
+priv fn read_month(text: str) -> Option<i32> {
+    let n = vali.text.parse_int(text) ?? return .None
+    let (year, month) = (n / 100, n % 100)
+    if year < 2000 || month < 1 || month > 12 { return .None }
+    .Some(year * 12 + month - 1)
+}
+
+/// What strategies there are, for messages.
+pub fn strategy_choices() -> str {
+    "one of ${std.text.join(STRATEGIES[..9].to_vec(), ", ")}, or YearMonthPeriod with the first and the last month after it, such as YearMonthPeriod202001202312"
+}
+
+const VERDICTS: [str; 6] = ["Valid", "Unofficial", "MissingDescription", "NoImages", "Gen1", "Error"]
+
+pub fn Verdict.name(v: Verdict) -> str { VERDICTS[v.index()].clone() }
+
+pub struct Place {
+    pub lat: f64
+    pub lng: f64
+}
+
+@derive(Copy, Eq)
+pub enum Direction { Forward, Backward }
+
+/// Which way to face in a country, compared with the car.
+pub struct Panning {
+    pub usual: Direction
+    /// Other ways for some panoramas. The first condition that holds decides.
+    pub cases: Vec<(vali.panos.Condition, Direction)> = []
+}
+
+pub struct Options {
+    /// How far from a place to look, in metres.
+    pub radius: i32
+    pub strategy: Strategy = .Newest
+    /// The first and the last month for `YearMonthPeriod`, counted from year 0.
+    pub from: i32 = 0
+    pub to: i32 = 0
+    /// The country that the places are in, if that's known.
+    pub country: str = ""
+    pub needs_description: bool = false
+    /// Whether to use another panorama instead of one from a bad camera, where there usually is one.
+    pub avoids_bad_cam: bool = false
+    /// Whether to note the panoramas that each one leads to.
+    pub links: bool = false
+    /// By country.
+    pub panning: Vec<(str, Panning)> = []
+    /// How many requests to make at once. More than `MOST_AT_ONCE` count as that many.
+    pub parallel: u64 = 100
+    /// How many more requests in a row may come to nothing before it's Google that's the problem, and
+    /// not those places. None, until it has given a proper answer.
+    pub patience: u64 = 0
+}
+
+/// Google can't be asked at all.
+@derive(Eq, Show)
+pub struct Unreachable {
+    pub message: str
+}
+
+/// The heights of the pictures that some cameras took.
+const GEN1: i32 = 1664
+const BAD_CAM: i32 = 6656
+
+/// Stands for the driving direction of a panorama that none is known for.
+const NO_DIRECTION: f64 = 1000.0
+
+/// Countries that have little else than pictures from a bad camera.
+const BAD_CAM_COUNTRIES: [str; 3] = ["IN", "NP", "NG"]
+
+/// The client in `main` is set up for as many connections.
+pub const MOST_AT_ONCE: u64 = 600
+
+/// What `patience` is after a proper answer.
+const PATIENCE: u64 = 100
+
+/// How often to make the same requests before giving up on Google.
+const TRIES: u64 = 3
+
+const PAUSE: std.time.Duration = std.time.Duration { ns: 5000000000 }
+
+/// A panorama at a place, and when it was taken.
+priv struct Dated {
+    id: str
+    year: i32
+    month: i32
+}
+
+/// What to ask about a place next.
+@derive(Copy, Eq)
+priv enum Next {
+    Search
+    /// The details of the panorama at this index that was chosen.
+    Chosen(u64)
+    /// The details of one that may do instead.
+    Other(u64)
+    Nothing
+}
+
+/// A place that's being looked up.
+priv struct Find {
+    lat: f64
+    lng: f64
+    next: Next = .Search
+    verdict: Verdict = .Error
+    pano: vali.panos.Pano = vali.panos.Pano {}
+    /// The panoramas there, the newest first.
+    dated: Vec<Dated> = []
+    /// Which of them was chosen.
+    chosen: u64 = 0
+    /// Whether the details of one couldn't be had.
+    had_trouble: bool = false
+}
+
+/// How a panorama was taken. It's an unusable one if Google has no details about it.
+priv struct Shot {
+    verdict: Verdict = .Unofficial
+    lat: f64 = 0.0
+    lng: f64 = 0.0
+    year: i32 = 0
+    month: i32 = 0
+    /// Where its arrows point.
+    arrows: Vec<f64> = []
+    driving_direction: Option<i32> = .None
+    elevation: Option<f64> = .None
+    is_scout: bool = false
+    height: i32 = 0
+}
+
+/// The answer isn't as expected.
+priv struct Odd {}
+
+/// Looks places up and returns what came of each, in order. `progress` hears how many are done, and
+/// decides whether to go on: otherwise the rest are errors.
+pub fn look_up(places: Vec<Place>, mut o: Options, mut rng: std.rand.Rng, progress: |u64| -> bool) -> Vec<(Verdict, vali.panos.Pano)> needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { Unreachable } {
+    let finds: Vec<Find> = [Find { lat: p.lat, lng: p.lng } for p in places]
+    // Enough for the ones that finish early to be followed by others.
+    let parallel = std.num.min(o.parallel, MOST_AT_ONCE)
+    let batch = parallel * 4
+    let open: Vec<u64> = []
+    let (started, tries): (u64, u64) = (0, 0)
+    while started < finds.len() || !open.is_empty() {
+        while open.len() < batch && started < finds.len() {
+            open.push(started)
+            started += 1
+        }
+        let requests = [request(finds[i], o) for i in open]
+        let answers = http.Client.execute_all(requests, parallel)
+        let failed: Vec<u64> = []
+        let problem = ""
+        let k: u64 = 0
+        for answer in move answers {
+            let i = open[k]
+            k += 1
+            let trouble: Option<str> = match move answer {
+                .Ok(response) => learn(mut finds[i], response.body, mut o, mut rng) ?? .Some("it answered with status ${response.status}.")
+                .Err(e) => .Some(e.describe())
+            }
+            if trouble is .Some(what) {
+                problem = what
+                failed.push(i)
+            }
+        }
+        o.patience = if failed.len() < k { PATIENCE } else { o.patience.saturating_sub(k) }
+        tries = if o.patience == 0 { tries + 1 } else { 0 }
+        if tries == TRIES { fail Unreachable { message: "Google doesn't answer: $problem" } }
+        // While it's Google that's the problem, these places get another chance.
+        if tries == 0 {
+            for i in failed { stumble(mut finds[i]) }
+            open = [i for i in open if finds[i].next != .Nothing]
+        }
+        if !progress(started - open.len()) { break }
+        if failed.len() * 2 > k { std.sys.Clock.sleep(PAUSE) }
+    }
+    let out: Vec<(Verdict, vali.panos.Pano)> = []
+    for f in move finds { out.push((f.verdict, f.pano)) }
+    out
+}
+
+/// The next request about a place.
+priv fn request(f: Find, o: Options) -> http.ClientRequest {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let method = match f.next {
+        .Chosen(i) | .Other(i) => {
+            body.push_str("[[\"apiv3\",null,null,null,\"US\",null,null,null,null,null,[[0]]],[\"en\",\"US\"],[[[2,")
+            vali.text.push_json_str(mut body, f.dated[i].id)
+            body.push_str("]]],[[1,2,3,4,8,6]]]")
+            "GetMetadata"
+        }
+        .Search | .Nothing => {
+            body.push_str("[[\"apiv3\",null,null,null,\"US\",null,null,null,null,null,[[false]]],[[null,null,")
+            vali.text.push_double(mut body, f.lat)
+            body.push_byte(',')
+            vali.text.push_double(mut body, f.lng)
+            body.push_str("],${o.radius}],[null,[\"en\",\"US\"],null,null,null,null,null,null,[2],null,[[[2,true,2],[3,true,2],[10,true,2]]]],[[1,2,3,4,8,6]]]")
+            "SingleImageSearch"
+        }
+    }
+    let r = http.ClientRequest.post("$SERVER/$method").with_text_body(body.to_str() ?? "")
+    // Every request's time counts from the start of its batch, so this includes waiting for others.
+    let timeout = http.ClientTimeout { connect_ms: 60000, headers_ms: 30000, total_ms: 0, idle_ms: 30000 }
+    let r = with(with(move r, "Content-Type", "application/json+protobuf"), "X-User-Agent", "grpc-web-javascript/0.1")
+    r.with_timeout(timeout).with_max_response_bytes(4000000)
+}
+
+/// Adds a header that's known to be a proper one.
+priv fn with(move r: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let without = r.clone()
+    r.with_header(name, value) ?? without
+}
+
+/// The body isn't an answer at all.
+priv struct Garbled {}
+
+/// Takes in an answer, and decides what to ask next. If the answer is an error instead, it returns
+/// that, and the next request stays the same.
+priv fn learn(mut f: Find, body: [u8], mut o: Options, mut rng: std.rand.Rng) -> Option<str> fails { Garbled } {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
+    let .Some(answer) = parsed else { fail Garbled {} }
+    let problem = problem(answer)
+    if f.next == .Search {
+        match problem {
+            "" => {
+                let read: Option<()> = try f.read_search(answer, mut o, mut rng)
+                if read is .None { return .Some("its answers aren't as expected.") }
+            }
+            "Search returned no images." | "Invalid location" | "Unrecoverable data loss or corruption." => f.finish(.NoImages)
+            _ => return .Some(problem)
+        }
+        return .None
+    }
+    if problem == "Internal error encountered." || problem == "The service is currently unavailable." { return .Some(problem) }
+    let shot = Shot {}
+    if at(answer, [1, 0]) is .Some(details) {
+        let read: Option<Shot> = try read_shot(details)
+        if read is .Some(known) {
+            if known.year > 2000 && (known.driving_direction ?? 0) <= 360 { shot = known }
+        }
+    }
+    match f.next {
+        .Chosen(i) => {
+            f.take(i, shot, mut o, mut rng)
+            f.settle(shot, o)
+        }
+        .Other(i) => {
+            if shot.verdict == .Valid && !f.is_unwanted(shot, f.dated[i].year, o) {
+                f.take(i, shot, mut o, mut rng)
+                f.finish(.Valid)
+            } else {
+                f.try_after(.Some(i), shot.verdict)
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+/// What Google says went wrong, or nothing if all is well.
+priv fn problem(answer: std.json.Value) -> str {
+    let said: Option<str> = match answer.len() {
+        1 => text(answer, [0, 2])
+        2 => text(answer, [1])
+        _ => .None
+    }
+    // One value alone is never an answer.
+    said ?? (if answer.len() < 2 { "Nothing" } else { "" })
+}
+
+/// Goes on after a request that failed.
+priv fn stumble(mut f: Find) {
+    f.had_trouble = true
+    match f.next {
+        .Other(i) => f.try_after(.Some(i), .Error)
+        _ => f.finish(.Error)
+    }
+}
+
+priv fn Find.finish(mut f: Find, verdict: Verdict) {
+    f.verdict = verdict
+    f.next = .Nothing
+}
+
+/// Reads what there is near a place, and chooses a panorama.
+priv fn Find.read_search(mut f: Find, answer: std.json.Value, mut o: Options, mut rng: std.rand.Rng) fails { Odd } {
+    let .Some(p) = at(answer, [1]) else { fail Odd {} }
+    let shot = read_shot(p)?
+    shot.arrows = distinct(shot.arrows)
+    let id = text_at(p, [1, 1])?
+    f.dated = panoramas(p, Dated { id: id.clone(), year: shot.year, month: shot.month })?
+    if shot.verdict == .Gen1 { return f.finish(.Gen1) }
+    let described = if at(p, [3, 2]) is .Some(_) { text(p, [3, 2, 0, 0]) } else { text(p, [3, 0, 0]) }
+    let description = described ?? ""
+    if o.needs_description && description == "" { return f.finish(.MissingDescription) }
+    f.pano.lat = shot.lat
+    f.pano.lng = shot.lng
+    f.pano.country = text(p, [5, 0, 1, 4]) ?? o.country.clone()
+    f.pano.subdivision = last_part(text(p, [3, 2, 1, 0]) ?? (if count(p, [3, 2]) == 1 { description.clone() } else { "" }))
+    f.pano.description_length = utf16_length(description)
+    f.pano.count = f.dated.len().to_i32()
+    if o.links { f.pano.links = links(p, f.dated)? }
+    let .Some(i) = choose(f.dated, f.pano.country, o, mut rng) else { return f.finish(.NoImages) }
+    f.chosen = i
+    if f.dated[i].id != id {
+        f.next = .Chosen(i)
+        return
+    }
+    shot.driving_direction = .Some(shot.driving_direction ?? NO_DIRECTION.to_i32())
+    shot.elevation = .Some(shot.elevation ?? 0.0)
+    f.take(i, shot, mut o, mut rng)
+    f.settle(shot, o)
+}
+
+/// Makes the panorama at an index the one to use.
+priv fn Find.take(mut f: Find, i: u64, shot: Shot, mut o: Options, mut rng: std.rand.Rng) {
+    f.pano.id = f.dated[i].id.clone()
+    f.pano.year = f.dated[i].year
+    f.pano.month = f.dated[i].month
+    f.pano.driving_direction = shot.driving_direction ?? 0
+    f.pano.arrows = shot.arrows.len().to_i32()
+    f.pano.elevation = (shot.elevation ?? -1.0).round_ties_even().to_i32()
+    f.pano.is_scout = shot.is_scout
+    f.pano.height = shot.height
+    let panning: Option<Direction> = .None
+    for (country, p) in mut o.panning {
+        if country != f.pano.country { continue }
+        panning = .Some(p.of(vali.panos.Pano { lat: shot.lat, lng: shot.lng, country: country.clone(), year: shot.year, month: shot.month, height: shot.height }))
+    }
+    let heading = heading(shot.arrows, f.pano.driving_direction, panning, mut rng)
+    f.pano.heading = (heading * 100.0).round_ties_even() / 100.0
+}
+
+/// Decides whether the chosen panorama is good enough.
+priv fn Find.settle(mut f: Find, shot: Shot, o: Options) {
+    if f.pano.driving_direction > 360 || f.pano.year < 2005 { return f.finish(.NoImages) }
+    if !f.is_unwanted(shot, f.pano.year, o) { return f.finish(shot.verdict) }
+    f.verdict = shot.verdict
+    f.try_after(.None, .Valid)
+}
+
+/// Whether it's worth looking for another panorama instead of this one.
+priv fn Find.is_unwanted(f: Find, shot: Shot, year: i32, o: Options) -> bool {
+    if shot.verdict == .Unofficial && o.strategy == .Newest { return true }
+    let is_bad_cam = shot.height == BAD_CAM && year > 2019
+    is_bad_cam && o.avoids_bad_cam && f.pano.country != "" && !BAD_CAM_COUNTRIES.any({ code => code == f.pano.country })
+}
+
+/// Asks about the first other panorama after the one at `i`, which was found to be `verdict`.
+priv fn Find.try_after(mut f: Find, i: Option<u64>, verdict: Verdict) {
+    let next = if i is .Some(n) { n + 1 } else { 0 }
+    if next == f.chosen { next += 1 }
+    if next < f.dated.len() {
+        f.next = .Other(next)
+        return
+    }
+    // None will do. What was said about the last one counts, unless it's better than the chosen one.
+    f.finish(if f.had_trouble { .Error } else if verdict == .Valid { f.verdict } else { verdict })
+}
+
+/// Reads how a panorama was taken.
+priv fn read_shot(p: std.json.Value) -> Shot fails { Odd } {
+    let height = int_at(p, [2, 2, 0])?
+    let verdict: Verdict = if height <= GEN1 { .Gen1 } else if is_googles(text_at(p, [4, 0, 0, 0, 0])?) { .Valid } else { .Unofficial }
+    let shot = Shot { verdict, height, lat: number_at(p, [5, 0, 1, 0, 2])?, lng: number_at(p, [5, 0, 1, 0, 3])?, year: -1, month: -1 }
+    if count(p, [6]) >= 8 {
+        shot.year = int_at(p, [6, 7, 0])?
+        shot.month = int_at(p, [6, 7, 1])?
+    }
+    shot.is_scout = text(p, [6, 5, 2]) == .Some("scout")
+    if at(p, [5, 0, 1, 2]) is .Some(_) { shot.driving_direction = .Some((number(p, [5, 0, 1, 2, 0]) ?? NO_DIRECTION).round_ties_even().to_i32()) }
+    if at(p, [5, 0, 1, 1]) is .Some(_) { shot.elevation = .Some(number(p, [5, 0, 1, 1, 0]) ?? -1.0) }
+    for i in 0..count(p, [5, 0, 6]) { shot.arrows.push(number_at(p, [5, 0, 6, i, 1, 3])?) }
+    shot
+}
+
+/// All panoramas at a place, the newest first. `usual` is the one that Google would show.
+priv fn panoramas(p: std.json.Value, usual: Dated) -> Vec<Dated> fails { Odd } {
+    let all: Vec<Dated> = [usual.clone()]
+    for i in 0..count(p, [5, 0, 8]) {
+        let place = int_at(p, [5, 0, 8, i, 0])?
+        let id = text_at(p, [5, 0, 3, 0, place.to_u64(), 0, 1])?
+        let has_date = count(p, [5, 0, 8, i, 1]) >= 2
+        all.push(Dated {
+            id
+            year: if has_date { int_at(p, [5, 0, 8, i, 1, 0])? } else { -1 }
+            month: if has_date { int_at(p, [5, 0, 8, i, 1, 1])? } else { -1 }
+        })
+    }
+    let out: Vec<Dated> = []
+    for d in all {
+        if d.year > 2000 && !out.any({ other => other.id == d.id }) { out.push(d.clone()) }
+    }
+    out.sort_by { a, b => (b.year * 100 + b.month).cmp(a.year * 100 + a.month) }
+    out
+}
+
+/// The panoramas that one leads to, without the others at the same place.
+priv fn links(p: std.json.Value, here: Vec<Dated>) -> Vec<vali.panos.Link> fails { Odd } {
+    let out: Vec<vali.panos.Link> = []
+    for i in 0..count(p, [5, 0, 3, 0]) {
+        let id = text_at(p, [5, 0, 3, 0, i, 0, 1])?
+        if here.any({ d => d.id == id }) { continue }
+        out.push(vali.panos.Link { id, lat: number_at(p, [5, 0, 3, 0, i, 2, 0, 2])?, lng: number_at(p, [5, 0, 3, 0, i, 2, 0, 3])? })
+    }
+    out
+}
+
+/// The panorama that a strategy picks, if any will do.
+priv fn choose(dated: Vec<Dated>, country: str, o: Options, mut rng: std.rand.Rng) -> Option<u64> {
+    if dated.is_empty() { return .None }
+    if o.strategy == .Newest { return .Some(0) }
+    if dated.len() == 1 && (o.strategy == .RandomAvoidNewest || o.strategy == .RandomAvoidOldest) { return .Some(0) }
+    let fit: Vec<u64> = []
+    for i in 0..dated.len() {
+        let month = dated[i].year * 12 + dated[i].month - 1
+        let fits = if o.strategy == .YearMonthPeriod { month >= o.from && month <= o.to } else { !may_be_gen1(country, dated[i].year) }
+        if fits { fit.push(i) }
+    }
+    let n = fit.len().to_i64()
+    let (from, to): (i64, i64) = match o.strategy {
+        .RandomNotNewest | .RandomAvoidNewest => (1, n)
+        .RandomNotOldest | .RandomAvoidOldest => (0, n - 1)
+        .SecondNewest => (1, 2)
+        .Oldest => (n - 1, n)
+        .SecondOldest => (n - 2, n - 1)
+        _ => (0, n)
+    }
+    if from < 0 || from >= to || to > n { return .None }
+    .Some(fit[from.to_u64() + rng.below((to - from).to_u64())])
+}
+
+/// Whether a panorama could be from the first camera, going by where and when it was taken.
+priv fn may_be_gen1(country: str, year: i32) -> bool {
+    match country {
+        "AU" | "CA" | "FR" => year < 2009
+        "NZ" => year < 2010
+        "US" | "JP" | "MX" => year < 2011
+        _ => false
+    }
+}
+
+priv fn Panning.of(mut p: Panning, pano: vali.panos.Pano) -> Direction {
+    for (condition, direction) in mut p.cases {
+        if condition.holds(pano) { return direction }
+    }
+    p.usual
+}
+
+/// Which way to face: along one of the arrows, or where the car went if there are none.
+priv fn heading(arrows: Vec<f64>, driving_direction: i32, panning: Option<Direction>, mut rng: std.rand.Rng) -> f64 {
+    let car = driving_direction.to_f64()
+    if arrows.is_empty() { return car }
+    let ways = road(arrows)
+    let .Some(direction) = panning else { return ways[rng.below(ways.len())] }
+    let best = ways[0]
+    for way in ways {
+        let (a, b) = ((way - car).abs(), (best - car).abs())
+        if (direction == .Forward && a < b) || (direction == .Backward && a > b) { best = way }
+    }
+    best
+}
+
+/// The two arrows that are closest to opposite, which are along the road rather than to the side.
+priv fn road(arrows: Vec<f64>) -> Vec<f64> {
+    if arrows.len() <= 2 { return arrows.clone() }
+    let best = arrows.clone()
+    let least = std.f64.INFINITY
+    for i in 0..arrows.len() {
+        for j in i + 1..arrows.len() {
+            let bend = ((arrows[i] - arrows[j]).abs() - 180.0).abs()
+            if arrows[i] != arrows[j] && bend < least {
+                least = bend
+                best = [arrows[i], arrows[j]]
+            }
+        }
+    }
+    best
+}
+
+priv fn distinct(numbers: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in numbers {
+        if !out.contains(x) { out.push(x) }
+    }
+    out
+}
+
+/// Whether a copyright line is Google's own, such as `© 2023 Google`.
+priv fn is_googles(line: str) -> bool {
+    let b: [u8] = line
+    let sign: [u8] = "© "
+    let name: [u8] = " Google"
+    let length = sign.len() + 4 + name.len()
+    let i: u64 = 0
+    while i + length <= b.len() {
+        let year = i + sign.len()
+        if b[i..year] == sign && b[year + 4..i + length] == name && b[year..year + 4].all({ c => c >= '0' && c <= '9' }) { return true }
+        i += 1
+    }
+    false
+}
+
+/// What comes after the last comma, as in `Vaduz, Oberland`.
+priv fn last_part(text: str) -> str {
+    let comma: Option<u64> = try text.rfind(",")
+    std.text.trim(if comma is .Some(i) { text[i + 1..] } else { text }).clone()
+}
+
+/// How long .NET finds a text.
+priv fn utf16_length(text: str) -> i32 {
+    let n: i32 = 0
+    for c: u32 in text.chars() { n += if c < 0x10000 { 1 } else { 2 } }
+    n
+}
+
+/// The value at a place in lists of lists, or none if it's missing or null.
+priv fn at(v: std.json.Value, path: [u64]) -> Option<view std.json.Value> {
+    if path.is_empty() { return if v.is_null() { .None } else { .Some(v) } }
+    let .Some(next) = v.at_view(path[0]) else { return .None }
+    at(next, path[1..])
+}
+
+/// How many values the list at a place has.
+priv fn count(v: std.json.Value, path: [u64]) -> u64 {
+    if at(v, path) is .Some(list) { list.len() } else { 0 }
+}
+
+priv fn number(v: std.json.Value, path: [u64]) -> Option<f64> {
+    if at(v, path) is .Some(x) { x.as_f64() } else { .None }
+}
+
+priv fn number_at(v: std.json.Value, path: [u64]) -> f64 fails { Odd } {
+    let .Some(x) = number(v, path) else { fail Odd {} }
+    x
+}
+
+priv fn int_at(v: std.json.Value, path: [u64]) -> i32 fails { Odd } {
+    let x = number_at(v, path)?
+    if x < -1000000.0 || x > 1000000.0 { fail Odd {} }
+    x.to_i32()
+}
+
+priv fn text(v: std.json.Value, path: [u64]) -> Option<str> {
+    if at(v, path) is .Some(x) { x.as_str() } else { .None }
+}
+
+priv fn text_at(v: std.json.Value, path: [u64]) -> str fails { Odd } {
+    let .Some(x) = text(v, path) else { fail Odd {} }
+    x
+}

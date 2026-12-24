@@ -1,0 +1,52 @@
+namespace vali.defaults
+
+priv fn weights(codes: str) -> Vec<vali.data.Weight> {
+    [vali.data.Weight { code: code.clone(), weight: 1 } for code in std.text.split_whitespace(codes)]
+}
+
+test "groups of countries become codes" {
+    let world = vali.data.map_weights("")
+    assert expand_countries(["at, de", "DE,,ch"], world) == ["AT", "DE", "CH"]
+    assert expand_countries(["*"], world) == expand_countries(["world"], world)
+    assert expand_countries(["europe"], world).contains("RU")
+    assert expand_countries(["lefthandtraffic"], weights("GB DE")) == ["GB"]
+    assert expand_countries(["righthandtraffic"], weights("GB DE JP")) == ["DE"]
+}
+
+test "countries get weights" {
+    let one = apply(vali.definition.Definition { country_codes: ["at"] })
+    assert one.country_distribution.get("AT")? == 10
+    let europe = apply(vali.definition.Definition { country_codes: ["europe"] })
+    assert europe.country_distribution.len() == europe.country_codes.len()
+    assert europe.geometry.countries.keys() == ["TR", "RU", "KZ", "ES"]
+    let weighed: Map<str, i32> = Map.new()
+    weighed.insert("AT", 3)
+    weighed.insert("DE", 4)
+    let given = apply(vali.definition.Definition { country_codes: ["AT", "DE"], country_distribution: weighed })
+    assert given.country_distribution.values() == [3, 4]
+}
+
+test "named expressions are written out, also inside each other" {
+    let names: Map<str, str> = Map.new()
+    names.insert("$$$$new", "Year gt 2020")
+    names.insert("$$$$good", "$$$$new and Month eq 5")
+    assert expand(names, "$$$$good or Year eq 1") == "((Year gt 2020) and Month eq 5) or Year eq 1"
+    let circular: Map<str, str> = Map.new()
+    circular.insert("$$$$me", "$$$$me")
+    assert expand(circular, "$$$$me").contains("$$$$me")
+}
+
+test "geometry filters in a list are combined alike" {
+    let filters: Vec<vali.definition.GeometryFilter> = [vali.definition.GeometryFilter { path: "a" }, vali.definition.GeometryFilter { path: "b", combination: "union" }]
+    combine_alike(mut filters)
+    assert filters[1].combination == "intersection"
+}
+
+test "country settings can name several countries" {
+    let settings: Map<str, i32> = Map.new()
+    settings.insert("AT,DE", 1)
+    settings.insert("europe", 2)
+    let out = by_country(settings)
+    assert out.get("AT")? == 1
+    assert out.get("CH")? == 2
+}

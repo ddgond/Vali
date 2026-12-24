@@ -1,0 +1,50 @@
+namespace vali.bzip2
+
+/// What the bzip2 tool makes of some texts, as hex.
+const EMPTY: str = "425a683917724538509000000000"
+const HELLO: str = "425a683931415926535917b2a5ee00000f5100001040040244a000310c008a1a1ce34868318d0e83c03e2ee48a70a1202f654bdc"
+const RUNS: str = "425a68393141592653591ff6eaef00000e4101e4003c0000800008200031064c40926a61a915b039b0ad1b14c9e582ceb2b96c6b039fc5dc914e142407fdbabbc0"
+const STREAMS: str = "425a6839314159265359eb575b000000099180400001201c00200020a54320c035389d4f2626a7c5dc914e14243ad5d6c000425a683917724538509000000000425a6839314159265359268a023400000281800e0188002000221868300702985dc914e142409a2808d0"
+
+priv fn unpack(hex: str) -> Vec<u8> fails { Corrupt, std.Malformed } { decompress(std.enc.hex_decode_vec(hex)?)? }
+
+priv fn problem(data: [u8]) -> str {
+    try { decompress(data)?; "" } catch { Corrupt { message } => message }
+}
+
+test "texts come back whole" {
+    assert unpack(EMPTY)?.is_empty()
+    assert std.text.from_utf8_lossy(unpack(HELLO)?) == "hello hello hello, hello\nhello hello hello, hello\nhello hello hello, hello\n"
+}
+
+test "runs of every length come back" {
+    let expected: Vec<u8> = []
+    let runs: [(u8, u64); 9] = [('a', 4), ('b', 5), ('c', 3), ('a', 260), ('b', 4), ('b', 4), ('d', 259), ('a', 1), (0, 1000)]
+    for (byte, count) in runs { expected.resize_u8(expected.len() + count, byte) }
+    assert unpack(RUNS)? == expected
+}
+
+test "streams after one another are one file, and what isn't one is ignored" {
+    let expected = "${std.text.repeat("first ", 10)}second"
+    assert std.text.from_utf8_lossy(unpack(STREAMS)?) == expected
+    let data = std.enc.hex_decode_vec(STREAMS)?
+    data.push_bytes(b"and more")
+    assert std.text.from_utf8_lossy(decompress(data)?) == expected
+}
+
+test "what's wrong with a file is said" {
+    assert problem(b"") == "It isn't a bzip2 file."
+    assert problem(b"PK is a zip file") == "It isn't a bzip2 file."
+    let whole = std.enc.hex_decode_vec(HELLO)?
+    for len in 4..whole.len() { assert problem(whole[..len]) != "" }
+    let changed: u64 = 0
+    for i in 4..whole.len() {
+        for bit in 0u8..8 {
+            let bad = whole.clone()
+            bad[i] = bad[i] ^ (1u8 << bit)
+            if problem(bad) == "" { changed += 1 }
+        }
+    }
+    // Only the bits that fill up the last byte don't matter, and a code that nothing uses.
+    assert changed < 10
+}

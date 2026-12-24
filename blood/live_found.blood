@@ -1,0 +1,87 @@
+namespace vali.live
+
+/// The locations that were found.
+pub struct Found {
+    /// All of them as a JSON list, but without the bracket at its end.
+    pub json: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where each one is in `json`.
+    pub spans: Vec<(u64, u64)> = []
+    pub points: vali.distribute.Points = vali.distribute.Points {}
+    /// The country of each, as an id in `codes`.
+    countries: Vec<i32> = []
+    codes: vali.table.Texts = vali.table.Texts {}
+    /// The panoramas that they have.
+    pub ids: Set<str> = Set.new()
+}
+
+pub fn Found.len(f: Found) -> u64 { f.spans.len() }
+
+pub fn Found.add(mut f: Found, lat: f64, lng: f64, country: str, id: str, json: [u8]) {
+    f.json.push_byte(if f.spans.is_empty() { '[' } else { ',' })
+    let start = f.json.len()
+    f.json.push_bytes(json)
+    f.spans.push((start, f.json.len()))
+    f.points.push(lat, lng)
+    f.countries.push(f.codes.id(country))
+    if id != "" { let _ = f.ids.insert(id.clone()) }
+}
+
+/// The positions of a country's locations.
+pub fn Found.in_country(mut f: Found, country: str) -> Vec<u32> {
+    let id = f.codes.id(country)
+    [i.to_u32() for i in 0..f.countries.len() if f.countries[i] == id]
+}
+
+pub fn Found.count(mut f: Found, country: str) -> u64 { f.in_country(country).len() }
+
+/// Writes all locations. If this ends early, the file is still as it was.
+pub fn Found.save(mut f: Found, path: str) needs { std.sys.Fs } fails { Stopped } {
+    let length = f.json.len()
+    if f.spans.is_empty() { return }
+    f.json.push_byte(']')
+    defer { f.json.truncate(length) }
+    write_file(path, f.json)?
+}
+
+/// Reads the locations of an earlier run. They stay as they are.
+priv fn read_found(path: str) -> Found needs { std.sys.Fs } fails { Stopped } {
+    let found = Found {}
+    let exists: Option<bool> = try std.sys.Fs.exists(path)
+    if !(exists ?? false) { return found }
+    try { read_list(std.sys.Fs.read(path)?, mut found)? } catch {
+        std.sys.IoError { .. } => fail Stopped { message: "$path can't be read." }
+        std.json.Bad { .. } => fail Stopped { message: "$path should have the locations of an earlier run, but it isn't a list of locations. Move it away to start without them." }
+    }
+    found
+}
+
+priv fn read_list(bytes: [u8], mut found: Found) fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let raw = p.read_raw()?
+        let (lat, lng): (Option<f64>, Option<f64>) = (.None, .None)
+        let (id, country) = ("", "")
+        let fields = std.json.Pull.new(raw)
+        fields.enter_object()?
+        while true {
+            let .Some(key) = fields.next_field_key()? else { break }
+            let name = std.text.lower(std.text.from_utf8_lossy(key))
+            if fields.peek_kind()? == .Null {
+                fields.skip_value()?
+                continue
+            }
+            match name {
+                "lat" => lat = .Some(fields.read_f64()?)
+                "lng" => lng = .Some(fields.read_f64()?)
+                "panoid" => id = fields.read_str()?
+                "countrycode" => country = fields.read_str()?
+                _ => fields.skip_value()?
+            }
+        }
+        // Without a position it isn't on the map.
+        if lat is .Some(lat) {
+            if lng is .Some(lng) { found.add(lat, lng, country, id, vali.json.compact(raw)) }
+        }
+    }
+}

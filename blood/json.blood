@@ -1,0 +1,129 @@
+/// Reads the JSON people write by hand: comments and trailing commas are fine, and property names
+/// match in any case.
+namespace vali.json
+
+/// What's wrong with a file or a value in it, in words for whoever wrote it.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+/// Parses JSON that may have comments, trailing commas and a byte order mark.
+pub fn parse(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse_bytes(relax(bytes))?
+}
+
+/// `bytes` as strict JSON. Comments and trailing commas turn into spaces, so every value stays
+/// where it was.
+pub fn relax(bytes: [u8]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    let n = out.len()
+    let i: u64 = 0
+    if n >= 3 && out[0] == 0xEF && out[1] == 0xBB && out[2] == 0xBF {
+        out[0] = ' '
+        out[1] = ' '
+        out[2] = ' '
+        i = 3
+    }
+    // The last comma, if nothing but space came after it, and whether a value came before it.
+    let comma: Option<u64> = .None
+    let after_value = false
+    while i < n {
+        let c = out[i]
+        if c == '"' {
+            i = string_end(out, i)
+            comma = .None
+            after_value = true
+        } else if c == '/' && i + 1 < n && (out[i + 1] == '/' || out[i + 1] == '*') {
+            let end = comment_end(out, i)
+            while i < end {
+                out[i] = ' '
+                i += 1
+            }
+        } else if c == ',' {
+            comma = if after_value { .Some(i) } else { .None }
+            after_value = false
+            i += 1
+        } else if c == ']' || c == '}' {
+            if comma is .Some(at) { out[at] = ' ' }
+            comma = .None
+            after_value = true
+            i += 1
+        } else {
+            if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+                comma = .None
+                after_value = c != '[' && c != '{' && c != ':'
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Just past the string that starts at `start`.
+priv fn string_end(bytes: [u8], start: u64) -> u64 {
+    let i = start + 1
+    while i < bytes.len() && bytes[i] != '"' {
+        i += if bytes[i] == '\\' { 2 } else { 1 }
+    }
+    if i < bytes.len() { i + 1 } else { bytes.len() }
+}
+
+/// Just past the comment that starts at `start`.
+priv fn comment_end(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let i = start + 2
+    if bytes[start + 1] == '/' {
+        while i < n && bytes[i] != '\n' { i += 1 }
+        return i
+    }
+    while i + 1 < n {
+        if bytes[i] == '*' && bytes[i + 1] == '/' { return i + 2 }
+        i += 1
+    }
+    n
+}
+
+/// The value of the property called `name`, in any case. The last one counts if there are several.
+pub fn property(v: std.json.Value, name: str) -> Option<view std.json.Value> {
+    let .Object { keys, values } = v else { return .None }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if std.text.eq_ignore_ascii_case(keys[i], name) { return .Some(values[i]) }
+    }
+    .None
+}
+
+/// JSON without the space between its parts.
+pub fn compact(json: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    let in_text = false
+    let i: u64 = 0
+    while i < json.len() {
+        let c = json[i]
+        if in_text {
+            out.push_byte(c)
+            if c == '\\' {
+                i += 1
+                if i < json.len() { out.push_byte(json[i]) }
+            } else if c == '"' {
+                in_text = false
+            }
+        } else if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+            out.push_byte(c)
+            in_text = c == '"'
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The line that a byte is on, counted from 1.
+pub fn line_of(bytes: [u8], at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..bytes.len() {
+        if i < at && bytes[i] == '\n' { line += 1 }
+    }
+    line
+}

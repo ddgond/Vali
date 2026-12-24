@@ -1,0 +1,89 @@
+namespace vali.definition
+
+/// What someone writes in JSON for `live-generate`.
+pub struct Live {
+    /// How many locations to find in each country.
+    pub countries: Map<str, i32> = Map.new()
+    /// Whether to make another file with locations that are this far apart, in metres. For that,
+    /// `overshoot` times as many are found as each country should have.
+    pub min_distance: Option<i32> = .None
+    pub overshoot: i32 = 1
+    pub tags: Vec<str> = []
+    /// The first and the last month, such as `2015-06`.
+    pub from: str = ""
+    pub to: str = ""
+    pub heading_mode: str = ""
+    pub heading_delta: Option<i32> = .None
+    pub pitch_mode: str = ""
+    pub pitch: Option<i32> = .None
+    pub pitch_min: Option<i32> = .None
+    pub pitch_max: Option<i32> = .None
+    pub zoom_mode: str = ""
+    pub zoom: Option<f64> = .None
+    pub zoom_min: Option<f64> = .None
+    pub zoom_max: Option<f64> = .None
+    /// How large the box around a point of a road is where a place is chosen, from 0 to 9.
+    pub box_precision: i32 = 4
+    /// How many places to look up at once.
+    pub parallel: i32 = 100
+    /// How far from a place a panorama may be, in metres.
+    pub radius: i32 = 100
+    pub filter: str = ""
+    pub strategy: str = ""
+    /// Areas to look in, instead of along roads.
+    pub geojson: Vec<str> = []
+    pub needs_description: bool = true
+    /// `Official`, `Unofficial` or `All`.
+    pub coverage: str = ""
+    /// How many places to look up before the locations are saved.
+    pub batch_size: i32 = 10000
+    /// Whether to go on to the panoramas that others lead to.
+    pub links: bool = false
+    pub bad_cam: str = ""
+}
+
+/// Reads a definition for `live-generate` that `vali.json.parse` accepted.
+pub fn read_live(v: std.json.Value) -> Live fails { vali.json.Invalid } {
+    let d = Live {}
+    each_property(v, "") { name, v, at =>
+        match name {
+            "countries" => d.countries = by_name(v, at) { v, at => int(v, at)? }?
+            "distribution" => {
+                d.min_distance = .Some(0)
+                each_property(v, at) { name, v, at =>
+                    match name {
+                        "minmindistance" => d.min_distance = .Some(int(v, at)?)
+                        "overshootfactor" => d.overshoot = int(v, at)?
+                        _ => ()
+                    }
+                }?
+            }
+            "locationtags" => d.tags = strings(v, at)?
+            "fromdate" => d.from = text(v, at)?
+            "todate" => d.to = text(v, at)?
+            "headingmode" => d.heading_mode = text(v, at)?
+            "headingdelta" => d.heading_delta = .Some(int(v, at)?)
+            "pitchmode" => d.pitch_mode = text(v, at)?
+            "pitch" => d.pitch = .Some(int(v, at)?)
+            "randompitchmin" => d.pitch_min = .Some(int(v, at)?)
+            "randompitchmax" => d.pitch_max = .Some(int(v, at)?)
+            "zoommode" => d.zoom_mode = text(v, at)?
+            "zoom" => d.zoom = .Some(number(v, at)?)
+            "randomzoommin" => d.zoom_min = .Some(number(v, at)?)
+            "randomzoommax" => d.zoom_max = .Some(number(v, at)?)
+            "boxprecision" => d.box_precision = int(v, at)?
+            "parallelrequests" => d.parallel = int(v, at)?
+            "radius" => d.radius = int(v, at)?
+            "locationfilter" => d.filter = text(v, at)?
+            "panoselectionstrategy" => d.strategy = text(v, at)?
+            "geojsonfiles" => d.geojson = strings(v, at)?
+            "rejectlocationswithoutdescription" => d.needs_description = bool(v, at)?
+            "acceptedcoverage" => d.coverage = text(v, at)?
+            "batchsize" => d.batch_size = int(v, at)?
+            "checklinkedpanoramas" => d.links = bool(v, at)?
+            "badcamstrategy" => d.bad_cam = text(v, at)?
+            _ => ()
+        }
+    }?
+    d
+}

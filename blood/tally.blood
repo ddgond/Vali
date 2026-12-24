@@ -1,0 +1,129 @@
+/// Counting the locations in the data by one of their properties.
+namespace vali.tally
+
+/// Why there's nothing to count.
+@derive(Eq, Show)
+pub struct Failed {
+    pub message: str
+}
+
+/// What locations can be counted by.
+@derive(Copy, Eq)
+priv enum By { SubdivisionCode, County, Year, Month, YearMonth, Surface }
+
+const NAMES: [(str, By); 6] = [
+    ("SubdivisionCode", .SubdivisionCode)
+    ("County", .County)
+    ("Year", .Year)
+    ("Month", .Month)
+    ("YearMonth", .YearMonth)
+    ("Surface", .Surface)
+]
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// Locations of a region or a country that have the same value. What has a number comes in its order.
+@derive(Eq, Hash)
+priv struct Value {
+    country: str
+    subdivision: str
+    number: i32
+    text: str
+}
+
+/// The property called `name`, or a message that lists them all.
+priv fn by(name: str) -> By fails { Failed } {
+    for (known, by) in NAMES {
+        if std.text.eq_ignore_ascii_case(known, name) { return by }
+    }
+    fail Failed { message: "Locations can't be counted by '$name', only by ${std.text.join([known.clone() for (known, _) in NAMES], ", ")}." }
+}
+
+/// The files that a report on these countries needs, by country.
+pub fn files(countries: Vec<str>, data: str) -> Vec<(str, Vec<str>)> {
+    let subdivisions = vali.data.subdivisions()
+    [(country.clone(), [vali.store.file(data, country, code) for code in vali.store.regions(subdivisions, country)]) for country in countries]
+}
+
+/// A table of how many locations there are with each value of a property, by region or by country.
+pub fn report(files: Vec<(str, Vec<str>)>, property: str, by_country: bool) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let by = by(property)?
+    let paths: Vec<str> = []
+    for (_, list) in files { paths.append_move(list.clone()) }
+    let results = std.tasks.par_map_dynamic(paths, 1) { path =>
+        let result: Result<Vec<(Value, i64)>, Failed> = try count(path, by, by_country)
+        result
+    }
+    let counts: Map<Value, i64> = Map.new()
+    for result in move results {
+        match move result {
+            .Ok(found) => for (value, count) in move found { counts.insert(value.clone(), (counts.get(value) ?? 0) + count) }
+            .Err(e) => fail e
+        }
+    }
+    let sorted: Vec<(Value, i64)> = []
+    counts.for_each { value, count => sorted.push((value.clone(), count)) }
+    sorted.sort_by { a, b => a.0.compare(b.0) }
+
+    let subdivisions = vali.data.subdivisions()
+    let columns: Vec<vali.print.Column> = [
+        vali.print.Column { heading: if by_country { "Country code" } else { "Subdivision code" } }
+        vali.print.Column { heading: "Name" }
+        vali.print.Column { heading: property.clone() }
+        vali.print.Column { heading: "Location count", right: true }
+    ]
+    let rows: Vec<Vec<str>> = []
+    for (value, count) in sorted {
+        let (code, name) = if by_country { (value.country.clone(), vali.data.country_name(value.country)) } else { (value.subdivision.clone(), vali.data.subdivision_name(subdivisions, value.country, value.subdivision) ?? "N/A") }
+        rows.push([code, name, value.text.clone(), vali.text.thousands(count)])
+    }
+    vali.print.table(columns, rows)
+}
+
+priv fn Value.compare(a: Value, b: Value) -> std.Ordering {
+    let regions = vali.text.compare("${a.country} ${a.subdivision}", "${b.country} ${b.subdivision}")
+    if regions != .Equal { return regions }
+    let numbers = a.number.cmp(b.number)
+    if numbers != .Equal { return numbers }
+    vali.text.compare(a.text, b.text)
+}
+
+/// Counts the locations of one file.
+priv fn count(path: str, by: By, by_country: bool) -> Vec<(Value, i64)> needs { std.sys.Fs } fails { Failed } {
+    let schema = vali.table.Schema {}
+    let country = schema.int_column(.Property(.CountryCode))
+    let subdivision = schema.int_column(.Property(.SubdivisionCode))
+    let (first, second): (vali.table.Field, vali.table.Field) = match by {
+        .SubdivisionCode => (.SubdivisionCode, .SubdivisionCode)
+        .County => (.County, .County)
+        .Year => (.Year, .Year)
+        .Month => (.Month, .Month)
+        .YearMonth => (.Year, .Month)
+        .Surface => (.Surface, .Surface)
+    }
+    let (first, second) = (schema.int_column(.Property(first)), schema.int_column(.Property(second)))
+    let table = vali.table.Table.new(schema)
+    try { table.read(schema, path)? } catch { _ => fail Failed { message: "$path can't be read." } }
+
+    let counts: Map<(i32, i32, i32, i32), i64> = Map.new()
+    for row in 0..table.len() {
+        let value = table.int(row, first)
+        // Some places have no county, and some roads no known surface.
+        if value == vali.table.NONE { continue }
+        let key = (table.int(row, country), if by_country { 0 } else { table.int(row, subdivision) }, value, table.int(row, second))
+        counts.insert(key, (counts.get(key) ?? 0) + 1)
+    }
+    let out: Vec<(Value, i64)> = []
+    counts.for_each { key, count =>
+        let (country, subdivision, x, y) = key
+        let (number, text): (i32, str) = match by {
+            .Year => (x, "$x")
+            .Month => (x, if x >= 1 && x <= 12 { MONTHS[(x - 1).to_u64()].clone() } else { "$x" })
+            .YearMonth => (x * 100 + y, "$x-${if y < 10 { "0" } else { "" }}$y")
+            _ => (0, table.texts.text(x).to_owned())
+        }
+        let subdivision = if by_country { "" } else { table.texts.text(subdivision).to_owned() }
+        out.push((Value { country: table.texts.text(country).to_owned(), subdivision, number, text }, count))
+    }
+    out
+}

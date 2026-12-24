@@ -1,0 +1,360 @@
+/// Areas on the map, read from GeoJSON, and whether a point is in one.
+namespace vali.area
+
+/// GeoJSON that can't be used.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+/// A side of a shape. Its ends are longitude and latitude.
+@derive(Copy)
+priv struct Edge {
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    /// Which shape it's a side of.
+    shape: u32
+    /// Whether the shape is a polygon, so that its inside counts too.
+    filled: bool
+}
+
+/// The part of the map that a polygon reaches over.
+@derive(Copy)
+pub struct Bounds {
+    pub west: f64
+    pub south: f64
+    pub east: f64
+    pub north: f64
+}
+
+/// Shapes, prepared for finding out whether a point is in any of them.
+///
+/// The bounds are divided into a grid of cells, and most cells have no edge in them, so that all
+/// their points are inside or all are outside. For a point in another cell, the edges at its
+/// latitude decide.
+pub struct Area {
+    edges: Vec<Edge> = []
+    shapes: u32 = 0
+    min_x: f64 = std.f64.INFINITY
+    max_x: f64 = std.f64.NEG_INFINITY
+    min_y: f64 = std.f64.INFINITY
+    max_y: f64 = std.f64.NEG_INFINITY
+    /// Bands of latitude, each with every edge that reaches into it.
+    bands: Scale = Scale {}
+    band_starts: Vec<u32> = []
+    band_edges: Vec<Edge> = []
+    columns: Scale = Scale {}
+    rows: Scale = Scale {}
+    cells: Vec<Cell> = []
+    /// The bounds of each polygon.
+    pub bounds: Vec<Bounds> = []
+}
+
+@derive(Copy, Eq)
+priv enum Cell { Outside, Inside, Edge }
+
+/// Divides a range into equal steps.
+@derive(Copy)
+priv struct Scale {
+    start: f64 = 0.0
+    per_unit: f64 = 0.0
+    steps: u64 = 0
+}
+
+priv fn scale(min: f64, max: f64, steps: u64) -> Scale {
+    Scale { start: min, per_unit: if max > min { steps.to_f64() / (max - min) } else { 0.0 }, steps }
+}
+
+/// The step that `x` is in, or the nearest one.
+@inline(always)
+priv fn step(s: Scale, x: f64) -> u64 {
+    let i = ((x - s.start) * s.per_unit).to_i64()
+    if i < 0 { 0 } else if i.to_u64() >= s.steps { s.steps - 1 } else { i.to_u64() }
+}
+
+/// Reads GeoJSON: a geometry, a feature or a collection.
+pub fn read(json: [u8]) -> Area fails { Invalid } {
+    let area = Area {}
+    try { read_object(mut area, json)? } catch {
+        std.json.Bad { at, expected, .. } => fail Invalid { message: "Expected $expected at byte $at." }
+        Invalid { message } => fail Invalid { message }
+    }
+    if area.edges.is_empty() { fail Invalid { message: "It has no shapes." } }
+    prepare(mut area)
+    area
+}
+
+priv fn read_object(mut area: Area, json: [u8]) fails { std.json.Bad, Invalid } {
+    let p = std.json.Pull.new(json)
+    let kind = ""
+    // Where the shape itself is: its type may come after it.
+    let inner: Option<(u64, u64)> = .None
+    p.enter_object()?
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        if std.json.key_eq(key, "type") {
+            kind = p.read_str()?
+        } else if std.json.key_eq(key, "coordinates") || std.json.key_eq(key, "geometry") || std.json.key_eq(key, "geometries") || std.json.key_eq(key, "features") {
+            let from = p.offset()
+            p.skip_value()?
+            inner = .Some((from, p.offset()))
+        } else {
+            p.skip_value()?
+        }
+    }
+    let .Some((from, to)) = inner else { fail Invalid { message: "Its type is '$kind', but the shape itself is missing." } }
+    let shape = json[from..to]
+    match kind {
+        "FeatureCollection" | "GeometryCollection" => read_objects(mut area, shape)?
+        "Feature" => if !is_null(shape)? { read_object(mut area, shape)? }
+        "Point" => read_coordinates(mut area, shape, 1, false)?
+        "MultiPoint" => read_coordinates(mut area, shape, 2, false)?
+        "LineString" => read_coordinates(mut area, shape, 1, false)?
+        "MultiLineString" => read_coordinates(mut area, shape, 2, false)?
+        "Polygon" => read_coordinates(mut area, shape, 2, true)?
+        "MultiPolygon" => read_coordinates(mut area, shape, 3, true)?
+        _ => fail Invalid { message: "Its type is '$kind', which isn't a type of GeoJSON." }
+    }
+}
+
+priv fn is_null(json: [u8]) -> bool fails { std.json.Bad } { std.json.Pull.new(json).peek_kind()? == .Null }
+
+priv fn read_objects(mut area: Area, json: [u8]) fails { std.json.Bad, Invalid } {
+    let p = std.json.Pull.new(json)
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { read_object(mut area, p.read_raw()?)? }
+}
+
+/// Reads nested lists of positions. `depth` is how many lists are around a position, not counting
+/// the position itself. For polygons the innermost list is a ring and the one around it a polygon.
+priv fn read_coordinates(mut area: Area, json: [u8], depth: u64, filled: bool) fails { std.json.Bad, Invalid } {
+    let p = std.json.Pull.new(json)
+    if p.peek_kind()? != .Array { return }
+    p.enter_array()?
+    read_level(mut area, mut p, depth, filled)?
+    area.shapes += 1
+}
+
+/// Reads the rest of a list that was just entered.
+priv fn read_level(mut area: Area, mut p: std.json.Pull, depth: u64, filled: bool) fails { std.json.Bad, Invalid } {
+    let first: Option<(f64, f64)> = .None
+    let last: Option<(f64, f64)> = .None
+    // A bare point has its numbers right in the list.
+    let numbers: Vec<f64> = []
+    while p.next_elem_kind()? is .Some(kind) {
+        if kind == .Number {
+            numbers.push(p.read_f64()?)
+            continue
+        }
+        p.enter_array()?
+        if depth > 1 {
+            read_level(mut area, mut p, depth - 1, filled)?
+            // Each ring's edges belong to their polygon, and each line is a shape of its own.
+            if depth != 2 || !filled { area.shapes += 1 }
+            continue
+        }
+        let x = position_number(mut p)?
+        let y = position_number(mut p)?
+        while p.next_elem_kind()? is .Some(_) { p.skip_value()? }
+        if last is .Some(before) { add_edge(mut area, before.0, before.1, x, y, filled) }
+        if first is .None { first = .Some((x, y)) }
+        last = .Some((x, y))
+    }
+    if numbers.len() >= 2 { add_edge(mut area, numbers[0], numbers[1], numbers[0], numbers[1], false) }
+    if first is .Some(start) {
+        if last is .Some(end) {
+            if filled && start != end { fail Invalid { message: "A polygon in it has a ring that doesn't end where it starts." } }
+        }
+    }
+    if depth == 2 && filled { area.shapes += 1 }
+}
+
+priv fn position_number(mut p: std.json.Pull) -> f64 fails { std.json.Bad, Invalid } {
+    if p.next_elem_kind()? is .None { fail Invalid { message: "A position in it has fewer than two numbers." } }
+    p.read_f64()?
+}
+
+priv fn add_edge(mut area: Area, x1: f64, y1: f64, x2: f64, y2: f64, filled: bool) {
+    area.edges.push(Edge { x1, y1, x2, y2, shape: area.shapes, filled })
+}
+
+priv fn prepare(mut area: Area) {
+    let last: Option<u32> = .None
+    for e in area.edges {
+        if e.filled {
+            // A shape's edges come one after another.
+            if last != .Some(e.shape) { area.bounds.push(Bounds { west: e.x1, south: e.y1, east: e.x1, north: e.y1 }) }
+            last = .Some(e.shape)
+            let i = area.bounds.len() - 1
+            let b = area.bounds[i]
+            area.bounds[i] = Bounds { west: b.west.min(e.x1).min(e.x2), south: b.south.min(e.y1).min(e.y2), east: b.east.max(e.x1).max(e.x2), north: b.north.max(e.y1).max(e.y2) }
+        }
+        area.min_x = area.min_x.min(e.x1).min(e.x2)
+        area.max_x = area.max_x.max(e.x1).max(e.x2)
+        area.min_y = area.min_y.min(e.y1).min(e.y2)
+        area.max_y = area.max_y.max(e.y1).max(e.y2)
+    }
+    prepare_bands(mut area)
+    prepare_cells(mut area)
+    area.edges = []
+}
+
+priv fn prepare_bands(mut area: Area) {
+    let edges = area.edges.len()
+    let bands = if edges > 131072 { 65536 } else { edges / 2 + 1 }
+    let counts: Vec<u32> = []
+    while true {
+        area.bands = scale(area.min_y, area.max_y, bands)
+        counts = Vec.filled(bands + 1, 0)
+        let total: u64 = 0
+        for e in area.edges {
+            let (low, high) = band_range(area.bands, e)
+            total += high - low + 1
+            for band in low..high + 1 { counts[band] += 1 }
+        }
+        // Long edges are in many bands. Fewer bands keep that from taking too much memory.
+        if total <= 8 * edges + 1024 || bands == 1 { break }
+        bands = bands / 2
+    }
+    let next: Vec<u32> = []
+    let sum: u32 = 0
+    for count in counts {
+        next.push(sum)
+        sum += count
+    }
+    area.band_starts = next.clone()
+    area.band_edges = Vec.filled(sum.to_u64(), area.edges[0])
+    for e in area.edges {
+        let (low, high) = band_range(area.bands, e)
+        for band in low..high + 1 {
+            area.band_edges[next[band].to_u64()] = e
+            next[band] += 1
+        }
+    }
+}
+
+priv fn band_range(bands: Scale, e: Edge) -> (u64, u64) {
+    let (a, b) = (step(bands, e.y1), step(bands, e.y2))
+    if a < b { (a, b) } else { (b, a) }
+}
+
+priv fn prepare_cells(mut area: Area) {
+    let side = (area.edges.len().to_f64().sqrt() * 2.0).to_u64()
+    let side = if side < 16 { 16 } else if side > 1024 { 1024 } else { side }
+    area.columns = scale(area.min_x, area.max_x, side)
+    area.rows = scale(area.min_y, area.max_y, side)
+    area.cells = Vec.filled(side * side, Cell.Outside)
+    // Rounding must not leave an edge out of a cell that it just reaches.
+    let margin = (area.max_x - area.min_x).abs().max((area.max_y - area.min_y).abs()) * 0.000000001
+    let row_height = (area.max_y - area.min_y) / side.to_f64()
+    for e in area.edges {
+        let (from, to) = if e.y1 <= e.y2 { (e, e) } else { (Edge { x1: e.x2, y1: e.y2, x2: e.x1, y2: e.y1, ..e }, e) }
+        let first = step(area.rows, from.y1 - margin)
+        let last = step(area.rows, from.y2 + margin)
+        for row in first..last + 1 {
+            // The part of the edge that's in this row.
+            let bottom = area.min_y + row.to_f64() * row_height - margin
+            let top = bottom + row_height + 2.0 * margin
+            let (left, right) = if from.y1 >= bottom && from.y2 <= top || from.y1 == from.y2 {
+                (from.x1.min(from.x2), from.x1.max(from.x2))
+            } else {
+                let slope = (from.x2 - from.x1) / (from.y2 - from.y1)
+                let a = from.x1 + (from.y1.max(bottom) - from.y1) * slope
+                let b = from.x1 + (from.y2.min(top) - from.y1) * slope;
+                (a.min(b), a.max(b))
+            }
+            let columns = step(area.columns, left - margin)..step(area.columns, right + margin) + 1
+            for column in columns { area.cells[row * side + column] = .Edge }
+        }
+    }
+    let width = (area.max_x - area.min_x) / side.to_f64()
+    for row in 0..side {
+        let y = area.min_y + (row.to_f64() + 0.5) * row_height
+        // Neighbouring cells without edges are on the same side.
+        let known: Option<Cell> = .None
+        for column in 0..side {
+            let i = row * side + column
+            if area.cells[i] == .Edge {
+                known = .None
+                continue
+            }
+            let cell = known ?? (if near_edges(area, area.min_x + (column.to_f64() + 0.5) * width, y) { Cell.Inside } else { Cell.Outside })
+            known = .Some(cell)
+            area.cells[i] = cell
+        }
+    }
+}
+
+/// Whether the point is in a shape or on its edge.
+pub fn Area.covers(area: Area, lng: f64, lat: f64) -> bool {
+    if !(lng >= area.min_x && lng <= area.max_x && lat >= area.min_y && lat <= area.max_y) { return false }
+    match area.cells[step(area.rows, lat) * area.rows.steps + step(area.columns, lng)] {
+        .Outside => false
+        .Inside => true
+        .Edge => near_edges(area, lng, lat)
+    }
+}
+
+/// Whether the point is in a shape, from the edges at its latitude: a line from it to the east
+/// crosses the sides of the polygons that it's in an odd number of times.
+priv fn near_edges(area: Area, x: f64, y: f64) -> bool {
+    let band = step(area.bands, y)
+    let i = area.band_starts[band].to_u64()
+    let end = area.band_starts[band + 1].to_u64()
+    while i < end {
+        let shape = area.band_edges[i].shape
+        let filled = area.band_edges[i].filled
+        let inside = false
+        while i < end && area.band_edges[i].shape == shape {
+            let e = area.band_edges[i]
+            i += 1
+            if e.x1 < x && e.x2 < x { continue }
+            if e.x2 == x && e.y2 == y { return true }
+            if e.y1 == y && e.y2 == y {
+                if x >= e.x1.min(e.x2) && x <= e.x1.max(e.x2) { return true }
+                continue
+            }
+            if (e.y1 > y && e.y2 <= y) || (e.y2 > y && e.y1 <= y) {
+                let side = orientation(e.x1, e.y1, e.x2, e.y2, x, y)
+                if side == 0 { return true }
+                if (side > 0) == (e.y2 > e.y1) { inside = !inside }
+            }
+        }
+        if inside && filled { return true }
+    }
+    false
+}
+
+/// Which side of the line from a to b the point c is on: positive for left, negative for right and
+/// 0 if it's exactly on the line.
+priv fn orientation(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i32 {
+    let left = (ax - cx) * (by - cy)
+    let right = (ay - cy) * (bx - cx)
+    let det = left - right
+    if det.abs() >= 0.000000000000001 * (left.abs() + right.abs()) && det != 0.0 { return if det > 0.0 { 1 } else { -1 } }
+    // Too close for rounded numbers to tell, so this is done with twice the digits.
+    let dx1 = difference(bx, ax)
+    let dy1 = difference(by, ay)
+    let dx2 = difference(cx, bx)
+    let dy2 = difference(cy, by)
+    let a = product(dx1, dy2)
+    let b = product(dy1, dx2)
+    let high = a.0 - b.0
+    let rest = ((a.0 - high) - b.0) + (a.1 - b.1)
+    let exact = high + rest
+    if exact > 0.0 { 1 } else if exact < 0.0 { -1 } else { 0 }
+}
+
+/// a - b as a rounded number and what the rounding left out.
+priv fn difference(a: f64, b: f64) -> (f64, f64) {
+    let d = a - b
+    let v = d - a;
+    (d, (a - (d - v)) - (b + v))
+}
+
+priv fn product(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let p = a.0 * b.0;
+    (p, std.f64.fma(a.0, b.0, -p) + (a.0 * b.1 + a.1 * b.0))
+}

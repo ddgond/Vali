@@ -1,0 +1,289 @@
+/// Picking locations that lie apart from each other.
+namespace vali.distribute
+
+/// Points to pick from, in the order they get their chance.
+pub struct Points {
+    pub lat: Vec<f64> = []
+    pub lng: Vec<f64> = []
+}
+
+pub fn Points.len(p: Points) -> u64 { p.lat.len() }
+
+pub fn Points.push(mut p: Points, lat: f64, lng: f64) {
+    p.lat.push(lat)
+    p.lng.push(lng)
+}
+
+/// The points at these positions, in that order.
+pub fn Points.select(p: Points, order: [u32]) -> Points {
+    Points { lat: [p.lat[i.to_u64()] for i in order], lng: [p.lng[i.to_u64()] for i in order] }
+}
+
+/// Points on the map, for finding those near another: cells as wide as the distance to keep, and a
+/// table from each cell that has points to a chain of them.
+///
+/// Most cells are empty. `marks` has a bit for every cell, shared between some, and tells so
+/// without looking the cell up.
+priv struct Grid {
+    limit: f64
+    /// The distance in degrees of latitude, squared: a hair less and a hair more.
+    inside: f64
+    outside: f64
+    /// The least that a difference in longitude can count for here, squared.
+    least: f64
+    per_lat: f64
+    per_lng: f64
+    marks: Vec<u8>
+    mark_mask: u64
+    mark_shift: u64
+    /// Cells by hash. 0 is a free place.
+    cells: Vec<u64>
+    /// The last point added to each cell, counting from 1.
+    last: Vec<u32>
+    mask: u64
+    shift: u64
+    points: Points = Points {}
+    /// The point added to the same cell before each one, counting from 1.
+    before: Vec<u32> = []
+}
+
+/// `furthest` is the greatest distance from the equator that a point can have, in degrees, and `most`
+/// how many points there can be.
+priv fn grid(distance: i32, furthest: f64, most: u64) -> Grid {
+    let d = distance.to_f64()
+    let cos = (furthest.min(89.0) * vali.geo.DEG_TO_RAD).cos().max(0.000001)
+    // A hair wider than the distance, so that rounding can't put a near point two cells away.
+    let per_metre = (1.0 - 0.000000001) / d
+    let bits: u64 = 10
+    while (1u64 << bits) < 16 * most { bits += 1 }
+    let slot_bits: u64 = 4
+    while (1u64 << slot_bits) < 2 * most { slot_bits += 1 }
+    let slots = 1u64 << slot_bits
+    let degrees = d / vali.geo.METRES_PER_DEGREE
+    Grid {
+        limit: d * d
+        inside: degrees * degrees * (1.0 - 0.000000000001)
+        outside: degrees * degrees * (1.0 + 0.000000000001)
+        least: cos * cos * (1.0 - 0.000000000001)
+        per_lat: vali.geo.METRES_PER_DEGREE * per_metre
+        per_lng: vali.geo.METRES_PER_DEGREE * cos * per_metre
+        marks: Vec.filled((1u64 << bits) / 8 + 8, 0)
+        mark_mask: (1u64 << bits) - 1
+        mark_shift: 64 - bits
+        cells: Vec.filled(slots, 0)
+        last: Vec.filled(slots, 0)
+        mask: slots - 1
+        shift: 64 - slot_bits
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn Grid.row(g: Grid, lat: f64) -> u64 { ((lat + 90.0) * g.per_lat).to_u64() + 1 }
+
+@inline(always) @overflow(wrap)
+priv fn Grid.col(g: Grid, lng: f64) -> u64 { ((lng + 180.0) * g.per_lng).to_u64() + 1 }
+
+/// The bit for a cell. The cells next to it in a row have the bits next to it.
+@inline(always) @overflow(wrap)
+priv fn Grid.mark(g: Grid, row: u64, col: u64) -> u64 { ((row * 0x9e37_79b9_7f4a_7c15) >> g.mark_shift) + col & g.mark_mask }
+
+/// The bits for a cell and the ones before and after it.
+@inline(always) @overflow(wrap)
+priv fn Grid.marks_around(g: Grid, row: u64, col: u64) -> u64 {
+    let bit = g.mark(row, col - 1)
+    (std.bytes.load_u64_le(g.marks, bit >> 3) >> (bit & 7)) & 7
+}
+
+/// Where a cell is in the table, or the free place where it would go.
+@inline(always) @overflow(wrap)
+priv fn Grid.slot(g: Grid, cell: u64) -> u64 {
+    let i = (cell * 0x9e37_79b9_7f4a_7c15) >> g.shift
+    while g.cells[i] != 0 && g.cells[i] != cell { i = i + 1 & g.mask }
+    i
+}
+
+/// Whether a point is nearer than the distance to one in the grid.
+@inline
+priv fn Grid.is_taken(g: Grid, lat: f64, lng: f64) -> bool {
+    let row = g.row(lat)
+    let col = g.col(lng)
+    let here = g.marks_around(row, col)
+    let south = g.marks_around(row - 1, col)
+    let north = g.marks_around(row + 1, col)
+    if here | south | north == 0 { return false }
+    (here & 2 != 0 && g.has_near(row, col, lat, lng)) || (here & 1 != 0 && g.has_near(row, col - 1, lat, lng)) || (here & 4 != 0 && g.has_near(row, col + 1, lat, lng)) || (south & 2 != 0 && g.has_near(row - 1, col, lat, lng)) || (north & 2 != 0 && g.has_near(row + 1, col, lat, lng)) || (south & 1 != 0 && g.has_near(row - 1, col - 1, lat, lng)) || (south & 4 != 0 && g.has_near(row - 1, col + 1, lat, lng)) || (north & 1 != 0 && g.has_near(row + 1, col - 1, lat, lng)) || (north & 4 != 0 && g.has_near(row + 1, col + 1, lat, lng))
+}
+
+/// Whether a cell has a point that's too near.
+priv fn Grid.has_near(g: Grid, row: u64, col: u64, lat: f64, lng: f64) -> bool {
+    let i = g.last[g.slot(row << 32 | col)]
+    while i != 0 {
+        let p = i.to_u64() - 1
+        let (dy, dx) = (g.points.lat[p] - lat, g.points.lng[p] - lng)
+        // Most points are clearly near or clearly not, which saves working out a cosine.
+        if dx * dx + dy * dy < g.inside { return true }
+        if dx * dx * g.least + dy * dy < g.outside && vali.geo.closer_than(g.points.lat[p], g.points.lng[p], lat, lng, g.limit) { return true }
+        i = g.before[p]
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn Grid.add(mut g: Grid, lat: f64, lng: f64) {
+    let (row, col) = (g.row(lat), g.col(lng))
+    let slot = g.slot(row << 32 | col)
+    g.cells[slot] = row << 32 | col
+    g.before.push(g.last[slot])
+    g.points.push(lat, lng)
+    g.last[slot] = g.points.len().to_u32()
+    let bit = g.mark(row, col)
+    g.marks[bit >> 3] = g.marks[bit >> 3] | (1u8 << (bit & 7).to_u8())
+    // Reading on from the last bits must find the first ones.
+    if bit < 64 {
+        let again = g.marks.len() - 8 + (bit >> 3)
+        g.marks[again] = g.marks[again] | (1u8 << (bit & 7).to_u8())
+    }
+}
+
+/// How far from the equator the points reach.
+priv fn furthest(p: Points) -> f64 {
+    let most: f64 = 0.0
+    for lat in p.lat { most = most.max(lat.abs()) }
+    most
+}
+
+/// Picks up to `goal` of the points. Each in turn is picked if it's at least `distance` metres from
+/// all picked before it, and from the points in `taken`. The result is their positions.
+pub fn place(points: Points, taken: Points, goal: u64, distance: i32) -> Vec<u32> {
+    if goal == 0 || points.len() == 0 { return [] }
+    let most = taken.len() + (if goal < points.len() { goal } else { points.len() })
+    let g = grid(distance, furthest(points).max(furthest(taken)), most)
+    for i in 0..taken.len() { g.add(taken.lat[i], taken.lng[i]) }
+    let picked: Vec<u32> = []
+    for i in 0..points.len() {
+        if picked.len() >= goal { break }
+        let (lat, lng) = (points.lat[i], points.lng[i])
+        if g.is_taken(lat, lng) { continue }
+        g.add(lat, lng)
+        picked.push(i.to_u32())
+    }
+    picked
+}
+
+/// Picks `goal` points as far apart as that many can be, by trying the distances that map makers
+/// choose from, starting at `least`. Returns their positions and the distance. If even the nearest
+/// distance has too few, that's what it returns.
+pub fn spread(points: Points, taken: Points, goal: i32, least: i32) -> (Vec<u32>, i32) {
+    let distances: Vec<i32> = [d for d in vali.distances.DISTANCES if d >= least]
+    if distances.is_empty() || goal <= 0 { return ([], 0) }
+    let low: u64 = 0
+    let high = distances.len()
+    let best: Option<(Vec<u32>, i32)> = .None
+    let nearest: Option<Vec<u32>> = .None
+    // Fewer points fit the farther apart they are, so this halves the distances that are left.
+    let probe = likely_distance(points, distances, goal)
+    while low < high {
+        let picked = place(points, taken, goal.to_u64(), distances[probe])
+        if picked.len() >= goal.to_u64() {
+            best = .Some((picked, distances[probe]))
+            low = probe + 1
+        } else {
+            if probe == 0 { nearest = .Some(picked) }
+            high = probe
+        }
+        // The same middle as C#'s, whose upper end is one lower: more points can fit at a farther
+        // distance now and then, and then the result depends on which ones were tried.
+        if low < high { probe = low + (high - 1 - low) / 2 }
+    }
+    if best is .Some(found) { return found }
+    let picked = nearest ?? place(points, taken, goal.to_u64(), distances[0]);
+    let distance = if picked.is_empty() { 0 } else { distances[0] };
+    (picked, distance)
+}
+
+/// Which distance is nearest to the one that `goal` points would have if they filled a rectangle
+/// around all of them.
+priv fn likely_distance(points: Points, distances: [i32], goal: i32) -> u64 {
+    let (min_lat, max_lat) = bounds(points.lat)
+    let (min_lng, max_lng) = bounds(points.lng)
+    let middle = (min_lat + max_lat) * 0.5 * 3.141592653589793 / 180.0
+    let height = (max_lat - min_lat) * vali.geo.METRES_PER_DEGREE
+    let width = (max_lng - min_lng) * vali.geo.METRES_PER_DEGREE * middle.cos()
+    let guess = (height.max(1.0) * width.max(1.0) / goal.to_f64()).sqrt()
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for i in 0..distances.len() {
+        let difference = (distances[i].to_f64() - guess).abs()
+        if difference < least {
+            least = difference
+            best = i
+        }
+    }
+    best
+}
+
+priv fn bounds(xs: [f64]) -> (f64, f64) {
+    let (min, max) = (std.f64.INFINITY, std.f64.NEG_INFINITY)
+    for x in xs {
+        min = min.min(x)
+        max = max.max(x)
+    }
+    (min, max)
+}
+
+/// Picks as many points as fit at a distance, one geohash cell after another. The result is their
+/// positions.
+pub fn place_evenly(points: Points, distance: i32) -> Vec<u32> {
+    let precision: vali.geo.Precision = if distance <= 200 { .Six } else if distance <= 1000 { .Five } else if distance <= 15000 { .Four } else { .Three }
+    let cells = vali.geo.Cells.of(precision)
+    let numbers: Vec<u64> = [cells.cell(points.lat[i], points.lng[i]) for i in 0..points.len()]
+    // Cells count as neighbours even if the distance reaches farther than that, and then the picks
+    // beyond them don't matter. That needs a grid for each cell.
+    let picks: Map<u64, Vec<u32>> = Map.new()
+    let out: Vec<u32> = []
+    for group in groups(numbers) {
+        let cell = numbers[group[0].to_u64()]
+        let around = Points {}
+        for near in cells.neighbours(cell) {
+            if picks.get_view(near) is .Some(found) {
+                for i in found.view_of() { around.push(points.lat[i.to_u64()], points.lng[i.to_u64()]) }
+            }
+        }
+        let picked: Vec<u32> = [group[i.to_u64()] for i in place(points.select(group), around, 1000000, distance)]
+        out.append_copy(picked)
+        picks.insert(cell, picked)
+    }
+    out
+}
+
+/// The positions of equal numbers, group by group, in the order that the groups first appear.
+pub fn groups(numbers: [u64]) -> Vec<Vec<u32>> {
+    let seen: Map<u64, u64> = Map.new()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..numbers.len() {
+        let group = match seen.index_of_opt(numbers[i]) {
+            .Some(at) => at
+            .None => {
+                seen.insert(numbers[i], out.len())
+                out.push([])
+                out.len() - 1
+            }
+        }
+        out[group].push(i.to_u32())
+    }
+    out
+}
+
+/// A random order. With weights, it's likelier for a point to come early the more weight it has.
+pub fn random_order(count: u64, weights: Vec<i32>, mut rng: std.rand.Rng) -> Vec<u32> {
+    let order: Vec<u32> = Vec.from_fn(count) { i => i.to_u32() }
+    if weights.is_empty() {
+        rng.shuffle(mut order)
+        return order
+    }
+    // Sorting by -ln(u) / weight draws them one by one with those weights. None of these are negative,
+    // so their bits are in the same order.
+    let keys: Vec<u64> = [((0.0 - (1.0 - rng.unit()).ln()) / weight.to_f64()).to_bits() for weight in weights]
+    order.sort_unstable_by { a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) }
+    order
+}

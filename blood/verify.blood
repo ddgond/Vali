@@ -1,0 +1,116 @@
+/// Looks a map's locations up at Google, so that it has the panoramas that are there now.
+namespace vali.verify
+
+/// A map asks for something that makes no sense.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+/// How many requests to make at once for those that failed before.
+const CAREFUL: u64 = 20
+
+/// What can decide which way to face.
+const PANNING_FIELDS: [vali.table.PanoField; 6] = [.CountryCode, .Lat, .Lng, .Year, .Month, .ResolutionHeight]
+
+/// What to ask Google, going by what the map says.
+pub fn options(o: vali.definition.Output) -> vali.google.Options fails { Invalid } {
+    let options = vali.google.Options { radius: 50, avoids_bad_cam: true }
+    if o.is_verified() {
+        let .Some((strategy, from, to)) = vali.google.read_strategy(o.pano_strategy) else {
+            fail Invalid { message: "panoVerificationStrategy must be ${vali.google.strategy_choices()}." }
+        }
+        options.strategy = strategy
+        options.from = from
+        options.to = to
+    }
+    if o.pano_parallel < 1 { fail Invalid { message: "panoVerificationParallelism must be at least 1." } }
+    options.parallel = o.pano_parallel.to_u64()
+    o.panning.for_each { country, p => options.panning.push((country.clone(), panning(country, p)?)) }
+    options
+}
+
+priv fn panning(country: str, p: vali.definition.Panning) -> vali.google.Panning fails { Invalid } {
+    if vali.data.country_name(country) == "" {
+        fail Invalid { message: "countryPanoVerificationPanning must have country codes. '$country' isn't one." }
+    }
+    let out = vali.google.Panning { usual: direction(p.usual, "defaultPanning")? }
+    for (expression, panning) in p.cases {
+        if expression == "" { fail Invalid { message: "The expression of a panningExpression can't be empty." } }
+        let condition = read(expression, "panningExpression")?
+        if !condition.uses_only(PANNING_FIELDS) {
+            fail Invalid { message: "The panningExpression $expression can only use countryCode, lat, lng, year, month and resolutionHeight." }
+        }
+        out.cases.push((condition, direction(panning, "panning")?))
+    }
+    out
+}
+
+priv fn direction(name: str, property: str) -> vali.google.Direction fails { Invalid } {
+    match std.text.lower(name) {
+        "indrivingdirection" => .Forward
+        "awayfromdrivingdirection" => .Backward
+        _ => fail Invalid { message: "$property must be either indrivingdirection or awayfromdrivingdirection." }
+    }
+}
+
+/// The condition that the looked-up panoramas have to meet.
+pub fn condition(o: vali.definition.Output) -> vali.panos.Condition fails { Invalid } {
+    read(o.pano_condition, "panoVerificationExpression")?
+}
+
+priv fn read(expression: str, property: str) -> vali.panos.Condition fails { Invalid } {
+    try { vali.panos.Condition.read(expression)? } catch {
+        vali.expr.Invalid { message } => fail Invalid { message: "Invalid $property $expression\n$message" }
+    }
+}
+
+/// Puts the panoramas that Google has now into the locations of a map, and drops the locations that
+/// have none.
+pub fn run(o: vali.definition.Output, mut parts: Vec<vali.output.Part>, mut rng: std.rand.Rng) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Invalid, vali.google.Unreachable } {
+    let options = options(o)?
+    let condition = condition(o)?
+    let spots = vali.output.unique(parts)
+    let places: Vec<vali.google.Place> = []
+    for (p, i) in spots {
+        if parts[p.to_u64()].locations[i.to_u64()] is .Some(l) { places.push(vali.google.Place { lat: l.lat, lng: l.lng }) }
+    }
+    let total = vali.text.thousands(places.len().to_i64())
+    vali.print.say("Looking $total locations up at Google.\n")
+    let results = vali.google.look_up(places, mut options, mut rng) { done =>
+        vali.print.progress("${vali.text.thousands(done.to_i64())} of $total")
+        true
+    }?
+    let failed = [i for i in 0..results.len() if results[i].0 == .Error]
+    if !failed.is_empty() {
+        options.parallel = std.num.min(options.parallel, CAREFUL)
+        let again = vali.google.look_up([places[i].clone() for i in failed], mut options, mut rng) { _ => true }?
+        for k in 0..failed.len() { results[failed[k]] = again[k].clone() }
+    }
+    vali.print.progress("")
+
+    // How many are left out because of each verdict, and because of the condition.
+    let lost: Vec<i64> = Vec.filled(vali.google.Verdict.values().len(), 0)
+    let refused: i64 = 0
+    for k in 0..spots.len() {
+        let (p, i) = (spots[k].0.to_u64(), spots[k].1.to_u64())
+        let .Some(l) = parts[p].locations[i].clone() else { continue }
+        let (verdict, pano) = results[k].clone()
+        pano.country = l.country.clone()
+        if verdict == .Valid && condition.holds(pano) {
+            pano.put_into(mut l)
+            parts[p].locations[i] = .Some(l)
+            continue
+        }
+        parts[p].locations[i] = .None
+        if verdict == .Valid { refused += 1 } else { lost[verdict.index()] += 1 }
+    }
+    let reasons: Vec<str> = []
+    for verdict in vali.google.Verdict.values() {
+        let count = lost[verdict.index()]
+        if count > 0 { reasons.push("${vali.text.thousands(count)} ${verdict.name()}") }
+    }
+    if refused > 0 { reasons.push("${vali.text.thousands(refused)} by panoVerificationExpression") }
+    if !reasons.is_empty() { vali.print.say("Left out: ${std.text.join(reasons, ", ")}\n") }
+    for part in mut parts { vali.output.write(o, mut part) }
+}

@@ -1,0 +1,60 @@
+namespace vali.roads
+
+/// The server's file with these files in it.
+priv fn packed(files: Vec<(str, str)>) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    for (path, text) in files { archive.put(path, text, .Deflated)? }
+    archive.to_bytes()
+}
+
+priv fn problem(served: Vec<u8>) -> str {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/roads-v2/roads.zip" }, 200, served.clone())
+        let message = try { ensure("/data")?; "" } catch { Failed { message } => message }
+        // Whatever went wrong, the next time starts from the beginning.
+        if message == "" || countries("/data").is_empty() { message } else { "It left ${countries("/data").len()} countries." }
+    }
+}
+
+test "the points along roads are downloaded once" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let served = packed([("LI/LI-01.csv", "47.1,9.5\r\n-1.5E-05,9.6\r\n"), ("LI/LI-02.csv", "47.3,9.7"), ("AD/AD-02.csv", "42.5,1.5\n"), ("a/b/c.csv", "1,2"), ("readme.txt", "Hello")])?
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/roads-v2/roads.zip" }, 200, served)
+        ensure("/data")?
+        ensure("/data")?
+        assert http.ClientStubCtrl.request_count() == 1
+        assert countries("/data") == ["AD", "LI"]
+        assert !std.sys.Fs.exists("/data/roads-v2.part")?
+        let points = read("/data", "LI")?
+        assert points.lat == [47.1, -0.000015, 47.3] && points.lng == [9.5, 9.6, 9.7]
+        std.sys.Fs.write("/data/roads-v2/AD/AD-03.csv", std.bytes.of_str("42.5,1.5\n\n42.5;1.5\n"))?
+        let message = try { read("/data", "AD")?; "" } catch { Failed { message } => message }
+        assert message.contains("AD-03.csv can't be used. Line 2")
+    }
+}
+
+test "a file without points or a damaged one isn't used" {
+    let good = packed([("LI/LI-01.csv", std.text.repeat("47.1,9.5\n", 100))])?
+    assert problem(good) == ""
+    assert problem(packed([("readme.txt", "Hello")])?).contains("no points")
+    assert problem([1u8, 2, 3]).contains("damaged")
+    good[60] = good[60] ^ 0xff
+    assert problem(good).contains("damaged")
+}
+
+test "a file can't put anything outside its folder" {
+    let served = packed([("LI/LI-01.csv", "47.1,9.5\n"), ("zz/evil.csv", "1,2\n")])?
+    // The package that makes such files refuses names like this one.
+    for i in 0..served.len() - 2 {
+        if served[i] == 'z' && served[i + 1] == 'z' && served[i + 2] == '/' {
+            served[i] = '.'
+            served[i + 1] = '.'
+        }
+    }
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/data")?
+        http.ClientStubCtrl.on_bytes(.Get, .Exact { path: "/roads-v2/roads.zip" }, 200, served)
+        let _: Option<()> = try ensure("/data")
+        assert !std.sys.Fs.exists("/data/evil.csv")? && !std.sys.Fs.exists("/evil.csv")?
+    }
+}

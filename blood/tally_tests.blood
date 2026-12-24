@@ -1,0 +1,46 @@
+namespace vali.tally
+
+/// A report on the two regions with made-up data.
+priv fn made(property: str, by_country: bool) -> str fails { Failed, std.sys.IoError } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/data/LI")?
+        std.sys.Fs.write("/data/LI/LI+LI-01.bin", vali.samples.data_file("LI-01", vali.samples.BALZERS))?
+        std.sys.Fs.write("/data/LI/LI+LI-07.bin", vali.samples.data_file("LI-07", vali.samples.SCHAAN))?
+        report([("LI", ["/data/LI/LI+LI-07.bin", "/data/LI/LI+LI-01.bin"])], property, by_country)?
+    }
+}
+
+test "locations are counted by region and value" {
+    assert made("Year", false)? == """
+    ┌──────────────────┬─────────┬──────┬────────────────┐
+    │ Subdivision code │ Name    │ Year │ Location count │
+    ├──────────────────┼─────────┼──────┼────────────────┤
+    │ LI-01            │ Balzers │ 2015 │              1 │
+    │ LI-01            │ Balzers │ 2021 │              2 │
+    │ LI-07            │ Schaan  │ 2010 │              1 │
+    │ LI-07            │ Schaan  │ 2022 │              1 │
+    │ LI-07            │ Schaan  │ 2023 │              1 │
+    └──────────────────┴─────────┴──────┴────────────────┘
+
+    """
+}
+
+test "a country's regions count together" {
+    assert made("surface", true)? == """
+    ┌──────────────┬───────────────┬─────────┬────────────────┐
+    │ Country code │ Name          │ surface │ Location count │
+    ├──────────────┼───────────────┼─────────┼────────────────┤
+    │ LI           │ Liechtenstein │ asphalt │              6 │
+    └──────────────┴───────────────┴─────────┴────────────────┘
+
+    """
+}
+
+test "missing values don't count, and other properties are refused" {
+    assert !made("County", false)?.contains("LI-01")
+    let message = try { made("Elevation", false)?; "" } catch {
+        Failed { message } => message
+        _ => "something else"
+    }
+    assert message == "Locations can't be counted by 'Elevation', only by SubdivisionCode, County, Year, Month, YearMonth, Surface."
+}

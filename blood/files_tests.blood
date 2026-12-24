@@ -1,0 +1,102 @@
+namespace vali.grid
+
+priv fn push_int(mut out: Vec<u8>, n: i32) {
+    let bits = n.to_i64().to_u64()
+    for i in 0..4 { out.push((bits >> (8 * i)).to_u8()) }
+}
+
+priv fn push_float(mut out: Vec<u8>, x: f64) {
+    let bits = x.to_bits()
+    for i in 0..8 { out.push((bits >> (8 * i)).to_u8()) }
+}
+
+/// Two rows of four one-degree cells, from 10 east and 52 north: 7 7 0 9 and 5 5 5 5, where 0 is no data.
+priv fn small(projection: u8) -> Vec<u8> {
+    let out: Vec<u8> = b"VGRD".to_vec()
+    push_int(mut out, 1)
+    out.push(projection)
+    push_float(mut out, 6371000.0)
+    push_int(mut out, 4)
+    push_int(mut out, 2)
+    for x in [10.0f64, 52.0, 1.0, 1.0] { push_float(mut out, x) }
+    out.push(0)
+    push_int(mut out, 3)
+    for (start, value) in [(0i32, 7u8), (2i32, 0u8), (3i32, 9u8)] {
+        push_int(mut out, start)
+        out.push(value)
+    }
+    push_int(mut out, 1)
+    push_int(mut out, 0)
+    out.push(5)
+    out
+}
+
+test "a grid gives the value of a point's cell" {
+    let g = read(std.compress.gzip.compress(small(0)))?
+    assert g.sample(51.5, 10.5) == 7.0
+    assert g.sample(51.5, 11.99) == 7.0
+    assert g.sample(51.5, 12.5).is_nan()
+    assert g.sample(51.5, 13.5) == 9.0
+    assert g.sample(50.5, 13.5) == 5.0
+    assert g.sample(52.5, 10.5).is_nan()
+    assert g.sample(49.5, 10.5).is_nan()
+    assert g.sample(51.5, 9.9).is_nan()
+    assert g.sample(51.5, 14.0).is_nan()
+}
+
+test "damaged grids are refused" {
+    assert (try read(b"VGRD")).is_err()
+    let whole = small(0)
+    assert (try read(std.compress.gzip.compress(whole[0..60]))).is_err()
+    assert (try read(std.compress.gzip.compress(small(2)))).is_err()
+}
+
+test "the Mollweide projection" {
+    let (x, y) = mollweide(0.0, 180.0, 1.0)
+    assert (x - 2.0 * ROOT_2).abs() < 0.000000001 && y.abs() < 0.000000001
+    let (x, y) = mollweide(90.0, 50.0, 1.0)
+    assert x.abs() < 0.000000001 && (y - ROOT_2).abs() < 0.000000001
+    let (x, y) = mollweide(-45.0, -90.0, 6371000.0);
+    // From the formula worked out by hand to a metre.
+    assert (y + 5334000.0).abs() < 3000.0 && x < 0.0
+}
+
+test "the fast projection is as good as the exact one" {
+    let g = read(std.compress.gzip.compress(small(1)))?
+    let rng = std.rand.seeded(3)
+    for _ in 0..20000 {
+        let (lat, lng) = (rng.unit() * 170.0 - 85.0, rng.unit() * 360.0 - 180.0)
+        let (x, y) = mollweide(lat, lng, 6371000.0)
+        let (nearly_x, nearly_y) = nearly_mollweide(g, lat, lng) ?? (0.0, 0.0)
+        assert (x - nearly_x).abs() < 0.0001 && (y - nearly_y).abs() < 0.0001
+    }
+    assert nearly_mollweide(g, 85.5, 0.0) is .None
+}
+
+test "location lists come in three forms" {
+    let list = r#"[{"lat": 1.5, "lng": -2, "extra": {"tags": ["AT", "x"]}, "heading": 5}, {"lat": null, "lng": 3}, {"Lat": 3, "LNG": 4}]"#
+    let a = vali.places.read("a.json", list)?
+    assert a.lat == [1.5, 3.0] && a.lng == [-2.0, 4.0]
+    assert a.has_tag(0, "AT") && a.has_tag(0, "x") && !a.has_tag(0, "A") && !a.has_tag(1, "AT")
+    let b = vali.places.read("b.json", "{\"name\": \"m\", \"customCoordinates\": $list}")?
+    assert b.lat == a.lat
+    let c = vali.places.read("c.csv", "1.5,-2\r\n\n3, 4,5\n")?
+    assert c.lat == a.lat && c.lng == a.lng
+    assert (try vali.places.read("d.csv", "lat,lng\n1,2\n")).is_err()
+    assert (try vali.places.read("e.json", "[1]")).is_err()
+}
+
+test "external data" {
+    let v = vali.external.Values.new(["score", "name"])
+    v.add(r#"{"12": {"score": "1,000.5", "other": "9"}, "13": {"name": "a"}, "x": {"score": "1"}}"#)?
+    v.add(r#"{"13": {"score": " (7) "}, "14": {"name": ""}}"#)?
+    assert v.text(12, 0) == "1,000.5"
+    assert v.text(12, 1) == ""
+    assert v.text(13, 1) == "a"
+    assert v.text(99, 1) == ""
+    assert v.number(12, 0) == .Some(1000.5)
+    assert v.number(13, 0) == .Some(-7.0)
+    assert v.number(13, 1) == .None
+    assert v.number(99, 0) == .None
+    assert (try v.add(r#"{"12": {"score": 5}}"#)).is_err()
+}

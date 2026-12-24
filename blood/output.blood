@@ -1,0 +1,267 @@
+/// Writing the map: the locations as JSON that GeoGuessr's map editor reads, and two lists of how
+/// many there are in each country and subdivision.
+namespace vali.output
+
+/// A region's locations, ready to be written.
+pub struct Part {
+    pub groups: Vec<Group> = []
+    nodes: Vec<i64> = []
+    /// Where each location's JSON is in `json`.
+    spans: Vec<(u64, u64)> = []
+    json: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Each location's country and subdivision, as ids in `codes`.
+    countries: Vec<i32> = []
+    subdivisions: Vec<i32> = []
+    codes: vali.table.Texts = vali.table.Texts {}
+    /// The locations themselves, if they're to be looked up before `write` turns them into JSON.
+    pub locations: Vec<Option<vali.table.Location>> = []
+}
+
+/// What became of a group of locations.
+pub struct Group {
+    pub count: u64
+    pub goal: i32
+    pub distance: i32
+    /// The subdivision of its first location, if it has any.
+    pub subdivision: str
+}
+
+/// Reads the records of the locations that were picked and turns them into JSON.
+pub fn prepare(o: vali.definition.Output, files: Vec<str>, groups: Vec<vali.regions.Group>) -> Part needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+    let part = Part {}
+    let writer = writer(o)
+    let total: u64 = 0
+    for g in groups { total += g.picks.len() }
+    part.nodes = Vec.filled(total, 0)
+    part.spans = Vec.filled(total, (0, 0))
+    part.countries = Vec.filled(total, 0)
+    part.subdivisions = Vec.filled(total, 0)
+    if o.is_verified() { part.locations = Vec.from_fn(total) { _ => Option<vali.table.Location>.None } }
+    for number in 0..files.len() {
+        let used = false
+        for g in groups { used = used || g.picks.any({ pick => pick.file.to_u64() == number }) }
+        if !used { continue }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[number]))?
+        let i: u64 = 0
+        for g in groups {
+            let tag: u64 = 0
+            for k in 0..g.picks.len() {
+                while tag < g.tags.len() && g.tags[tag].0 <= k { tag += 1 }
+                if g.picks[k].file.to_u64() == number {
+                    let l = vali.table.read_location(map.view_of(), g.picks[k].at.to_u64())
+                    if tag > 0 { l.tag = g.tags[tag - 1].1.clone() }
+                    part.nodes[i] = l.node
+                    part.countries[i] = part.codes.id(l.country)
+                    part.subdivisions[i] = part.codes.id(l.subdivision)
+                    if o.is_verified() {
+                        part.locations[i] = .Some(l)
+                    } else {
+                        let start = part.json.len()
+                        writer.push(l, mut part.json)
+                        part.spans[i] = (start, part.json.len())
+                    }
+                }
+                i += 1
+            }
+        }
+        map.close()?
+    }
+    let first: u64 = 0
+    for g in groups {
+        let subdivision = if g.picks.is_empty() { "" } else { part.codes.text(part.subdivisions[first]).to_owned() }
+        part.groups.push(Group { count: g.picks.len(), goal: g.goal, distance: g.distance, subdivision })
+        first += g.picks.len()
+    }
+    part
+}
+
+/// Turns the locations that a part still has into JSON.
+pub fn write(o: vali.definition.Output, mut part: Part) {
+    let writer = writer(o)
+    let locations = std.mem.take(mut part.locations)
+    for i in 0..locations.len() {
+        let .Some(l) = locations[i].clone() else { continue }
+        let start = part.json.len()
+        writer.push(l, mut part.json)
+        part.spans[i] = (start, part.json.len())
+    }
+}
+
+/// Turns locations into JSON.
+priv struct Writer {
+    output: vali.definition.Output
+    tags: vali.tags.Tags
+    /// The heading expression for a country, or for all under "".
+    headings: Map<str, vali.expr.Program> = Map.new()
+    schema: vali.table.Schema = vali.table.Schema {}
+    /// The one location that those are worked out for.
+    table: vali.table.Table = vali.table.Table {}
+}
+
+priv fn writer(o: vali.definition.Output) -> Writer {
+    let w = Writer { output: o.clone(), tags: vali.tags.read(o.tags) }
+    w.add_heading("", o.heading)
+    o.country_headings.for_each { country, heading => w.add_heading(country, heading) }
+    w.table = vali.table.Table.new(w.schema)
+    w.table.ints = Vec.filled(w.schema.ints.len(), 0)
+    w.table.reals = Vec.filled(w.schema.reals.len(), 0.0)
+    w
+}
+
+priv fn Writer.add_heading(mut w: Writer, country: str, heading: str) {
+    if heading == "" { return }
+    let program: Option<vali.expr.Program> = try vali.expr.number(heading, mut w.schema)
+    if program is .Some(p) { w.headings.insert(country.clone(), p) }
+}
+
+/// Which way the map faces at a location.
+priv fn Writer.heading(mut w: Writer, l: vali.table.Location) -> i32 {
+    let heading = l.number(.Heading)
+    if w.headings.is_empty() { return heading }
+    // Only these are known here. The rest count as 0 or missing, as in the .NET version.
+    for c in 0..w.schema.ints.len() {
+        w.table.ints[c] = match w.schema.ints[c] {
+            .Property(.Heading) => heading
+            .Property(.DrivingDirectionAngle) => l.number(.DrivingDirectionAngle) & 0xffff
+            .Property(.CountryCode) => w.table.texts.id(l.country)
+            .Property(.SubdivisionCode) => w.table.texts.id(l.subdivision)
+            .Property(field) => if field.optional() { vali.table.NONE } else { 0 }
+            _ => 0
+        }
+    }
+    let program = w.headings.get_view(l.country) ?? (w.headings.get_view("") ?? return heading)
+    program.number(w.table, 0)
+}
+
+priv fn Writer.push(mut w: Writer, l: vali.table.Location, mut out: std.bytes.Bytes) {
+    out.push_str("{\"lat\":")
+    vali.text.push_double(mut out, l.lat)
+    out.push_str(",\"lng\":")
+    vali.text.push_double(mut out, l.lng)
+    out.push_str(",\"heading\":")
+    let heading = w.heading(l)
+    // The .NET version does this with floating point, where whole turns to the left leave -0.
+    if heading < 0 && heading % 360 == 0 { out.push_byte('-') }
+    out.push_i64((heading % 360).to_i64())
+    if w.output.zoom is .Some(zoom) {
+        out.push_str(",\"zoom\":")
+        vali.text.push_double(mut out, zoom)
+    }
+    if w.output.pitch is .Some(pitch) {
+        out.push_str(",\"pitch\":")
+        vali.text.push_double(mut out, pitch)
+    }
+    let tags = w.tags.of(l)
+    if !tags.is_empty() {
+        out.push_str(",\"extra\":{\"tags\":[")
+        for i in 0..tags.len() {
+            if i > 0 { out.push_byte(',') }
+            vali.text.push_json_str(mut out, tags[i])
+        }
+        out.push_str("]}")
+    }
+    if w.output.is_verified() || w.output.pano_id_countries.contains(l.country) {
+        out.push_str(",\"panoId\":")
+        vali.text.push_json_str(mut out, l.pano_id)
+    }
+    out.push_byte('}')
+}
+
+/// The finished files.
+pub struct Written {
+    pub locations: std.bytes.Bytes
+    pub count: u64
+    /// The lists, unless there's nothing to list.
+    pub countries: Option<str>
+    pub subdivisions: str
+}
+
+/// Every location once, sorted by node: its part and its number there. One that's in several parts
+/// counts in the first.
+pub fn unique(parts: Vec<Part>) -> Vec<(u32, u32)> {
+    let order: Vec<(i64, u32, u32)> = []
+    for p in 0..parts.len() {
+        for i in 0..parts[p].nodes.len() { order.push((parts[p].nodes[i], p.to_u32(), i.to_u32())) }
+    }
+    order.sort_unstable()
+    let last: Option<i64> = .None
+    order.retain { location =>
+        let is_new = last != .Some(location.0)
+        last = .Some(location.0)
+        is_new
+    }
+    [(p, i) for (_, p, i) in order]
+}
+
+/// Puts the parts together. A location that's in several counts once. `goals` has every country's.
+pub fn assemble(parts: Vec<Part>, goals: Map<str, i32>, deterministic: bool, mut rng: std.rand.Rng) -> Written {
+    let size: u64 = 2
+    // The codes of all parts together, and which of them each part's ids stand for.
+    let codes = vali.table.Texts {}
+    let ids: Vec<Vec<i32>> = []
+    for p in 0..parts.len() {
+        size += parts[p].json.len() + parts[p].nodes.len()
+        ids.push([codes.id(parts[p].codes.text(id)) for id in 0..parts[p].codes.len()])
+    }
+    let order = unique(parts)
+    // Without JSON, it turned out not to be usable.
+    order.retain { place =>
+        let (from, to) = parts[place.0.to_u64()].spans[place.1.to_u64()]
+        to > from
+    }
+    if !deterministic { rng.shuffle(mut order) }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+    let countries: Vec<i32> = Vec.filled(codes.len().to_u64(), 0)
+    let subdivisions: Vec<i32> = Vec.filled(codes.len().to_u64(), 0)
+    out.push_byte('[')
+    for k in 0..order.len() {
+        let (part, number) = order[k]
+        let (p, i) = (part.to_u64(), number.to_u64())
+        let (from, to) = parts[p].spans[i]
+        if k > 0 { out.push_byte(',') }
+        out.push_bytes(parts[p].json.view_range(from, to))
+        countries[ids[p][parts[p].countries[i].to_u64()].to_u64()] += 1
+        subdivisions[ids[p][parts[p].subdivisions[i].to_u64()].to_u64()] += 1
+    }
+    out.push_byte(']')
+    let countries = counted(codes, countries)
+    Written {
+        locations: out
+        count: order.len()
+        countries: if countries.len() > 1 { .Some(country_list(countries, goals)) } else { .None }
+        subdivisions: subdivision_list(counted(codes, subdivisions), parts)
+    }
+}
+
+/// The codes that were counted, sorted, with their counts.
+priv fn counted(codes: vali.table.Texts, counts: Vec<i32>) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    for id in 0..codes.len() {
+        if counts[id.to_u64()] > 0 { out.push((codes.text(id).to_owned(), counts[id.to_u64()])) }
+    }
+    out.sort_by { a, b => vali.text.compare(a.0, b.0) }
+    out
+}
+
+priv fn country_list(counts: Vec<(str, i32)>, goals: Map<str, i32>) -> str {
+    let out = ""
+    for (code, count) in counts { out.push("$code\t$count\t${goals.get(code) ?? 0}\n") }
+    out
+}
+
+priv fn subdivision_list(counts: Vec<(str, i32)>, parts: Vec<Part>) -> str {
+    let groups: Map<str, (i32, i32)> = Map.new()
+    for part in parts {
+        for g in part.groups {
+            if g.count > 0 { groups.insert(g.subdivision.clone(), (g.goal, g.distance)) }
+        }
+    }
+    let out = ""
+    for (code, count) in counts {
+        if code == "" { continue }
+        let (goal, distance) = groups.get(code) ?? (0, 0)
+        out.push("$code\t$count\t$goal\t${distance}m.\n")
+    }
+    out
+}

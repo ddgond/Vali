@@ -1,0 +1,157 @@
+namespace vali.expr
+
+/// A part of an expression. Numbers are indexes: `token` into the tokens, the rest into the parts.
+@derive(Copy)
+priv enum Node {
+    Literal { token: u64 }
+    /// A property of the location, its external data or the current location.
+    Property { token: u64 }
+    Binary { token: u64, left: u64, right: u64 }
+    Negative { token: u64, operand: u64 }
+    /// `operand in [..]`: `count` literals from the token `first` on, with commas between.
+    In { token: u64, operand: u64, first: u64, count: u64 }
+}
+
+priv struct Parser {
+    source: str
+    tokens: Vec<Token>
+    nodes: Vec<Node> = []
+    /// The next token.
+    pos: u64 = 0
+}
+
+/// Parses a whole expression and returns the index of its outermost part.
+priv fn parse(mut p: Parser) -> u64 fails { Invalid } {
+    let root = parse_or(mut p)?
+    if p.tokens[p.pos].kind != .End {
+        fail p.wrong("Unexpected token '${p.tokens[p.pos].text}' at position ${p.tokens[p.pos].at}.")
+    }
+    root
+}
+
+priv fn Parser.kind(p: Parser) -> Kind { p.tokens[p.pos].kind }
+
+/// An error at the next token.
+priv fn Parser.wrong(p: Parser, detail: str) -> Invalid {
+    problem(p.source, p.tokens[p.pos].at, p.tokens[p.pos].len, detail)
+}
+
+priv fn Parser.add(mut p: Parser, node: Node) -> u64 {
+    p.nodes.push(node)
+    p.nodes.len() - 1
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { Invalid } {
+    let left = parse_and(mut p)?
+    while p.kind() == .Or {
+        let token = p.pos
+        p.pos += 1
+        let right = parse_and(mut p)?
+        left = p.add(.Binary { token, left, right })
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { Invalid } {
+    let left = parse_comparison(mut p)?
+    while p.kind() == .And {
+        let token = p.pos
+        p.pos += 1
+        let right = parse_comparison(mut p)?
+        left = p.add(.Binary { token, left, right })
+    }
+    left
+}
+
+priv fn parse_comparison(mut p: Parser) -> u64 fails { Invalid } {
+    let left = parse_sum(mut p)?
+    let token = p.pos
+    match p.kind() {
+        .Eq | .Neq | .Lt | .Lte | .Gt | .Gte => {
+            p.pos += 1
+            let right = parse_sum(mut p)?
+            p.add(.Binary { token, left, right })
+        }
+        .In => {
+            p.pos += 1
+            if p.kind() != .OpenList {
+                fail p.wrong("Expected '[' after 'in' at position ${p.tokens[p.pos].at}.")
+            }
+            p.pos += 1
+            let first = p.pos
+            let count: u64 = 0
+            while true {
+                match p.kind() {
+                    .Whole | .Decimal | .Text | .Bool | .Null => ()
+                    _ => fail p.wrong("Expected a literal value in 'in' list at position ${p.tokens[p.pos].at}.")
+                }
+                p.pos += 1
+                count += 1
+                if p.kind() != .Comma { break }
+                p.pos += 1
+            }
+            if p.kind() != .CloseList {
+                fail p.wrong("Expected ']' to close 'in' list at position ${p.tokens[p.pos].at}.")
+            }
+            p.pos += 1
+            p.add(.In { token, operand: left, first, count })
+        }
+        _ => left
+    }
+}
+
+priv fn parse_sum(mut p: Parser) -> u64 fails { Invalid } {
+    let left = parse_product(mut p)?
+    while p.kind() == .Plus || p.kind() == .Minus {
+        let token = p.pos
+        p.pos += 1
+        let right = parse_product(mut p)?
+        left = p.add(.Binary { token, left, right })
+    }
+    left
+}
+
+priv fn parse_product(mut p: Parser) -> u64 fails { Invalid } {
+    let left = parse_sign(mut p)?
+    while p.kind() == .Times || p.kind() == .Divide || p.kind() == .Modulo {
+        let token = p.pos
+        p.pos += 1
+        let right = parse_sign(mut p)?
+        left = p.add(.Binary { token, left, right })
+    }
+    left
+}
+
+priv fn parse_sign(mut p: Parser) -> u64 fails { Invalid } {
+    if p.kind() != .Minus { return parse_operand(mut p)? }
+    let token = p.pos
+    p.pos += 1
+    let operand = parse_operand(mut p)?
+    p.add(.Negative { token, operand })
+}
+
+priv fn parse_operand(mut p: Parser) -> u64 fails { Invalid } {
+    let token = p.pos
+    match p.kind() {
+        .Open => {
+            p.pos += 1
+            let inner = parse_or(mut p)?
+            if p.kind() != .Close {
+                let at = p.tokens[token].at
+                fail problem(p.source, at, 1, "Unmatched '(' at position $at.")
+            }
+            p.pos += 1
+            inner
+        }
+        .Whole | .Decimal | .Text | .Bool | .Null => {
+            p.pos += 1
+            p.add(.Literal { token })
+        }
+        .Property | .External | .Current => {
+            p.pos += 1
+            p.add(.Property { token })
+        }
+        .End => fail problem(p.source, p.tokens[token].at, 1, "Unexpected end of expression.")
+        _ => fail p.wrong("Expected operand but found '${p.tokens[token].text}' at position ${p.tokens[token].at}.")
+    }
+}

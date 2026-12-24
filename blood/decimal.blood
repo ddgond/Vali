@@ -1,0 +1,51 @@
+/// Goal arithmetic. The C# version computes goals in `decimal`, so ties and rounding follow that
+/// type here: 28 decimals, half to even.
+namespace vali.decimal
+
+/// `part / whole * total` rounded to a whole number, dividing first like the C# expression
+/// `((decimal)part / whole * total).RoundToInt()`.
+pub fn share(part: i64, whole: i64, total: i64) -> i32 fails { std.DivByZero } {
+    if whole == 0 { fail std.DivByZero {} }
+    if part == 0 || total == 0 { return 0 }
+    // The quotient keeps 28 decimals; the product then keeps what 96 bits hold.
+    let scale: u32 = 28
+    let quotient = divide_even(std.bigint.BigInt.from_i64(part).mul(power_of_ten(scale)), std.bigint.BigInt.from_i64(whole))?
+    let product = quotient.mul(std.bigint.BigInt.from_i64(total))
+    let limit = std.bigint.BigInt.one().shl(96)
+    let dropped: u32 = 0
+    let kept = product.clone()
+    while kept.abs() >= limit {
+        dropped += 1
+        kept = divide_even(product, power_of_ten(dropped))?
+    }
+    divide_even(kept, power_of_ten(scale - dropped))?.to_i64_wrapping().to_i32()
+}
+
+/// `a * b / c` rounded to a whole number, half to even: exact until the rounding, like
+/// `((decimal)a * b / c).RoundToInt()`.
+pub fn ratio(a: i64, b: i64, c: i64) -> i32 fails { std.DivByZero } {
+    if c == 0 { fail std.DivByZero {} }
+    let top = a * b
+    let sign: i64 = if (top < 0) != (c < 0) { -1 } else { 1 }
+    let n = top.unsigned_abs()
+    let d = c.unsigned_abs()
+    let whole = n / d
+    let twice = (n % d) * 2
+    if twice > d || (twice == d && whole % 2 == 1) { whole += 1 }
+    (whole.to_i64() * sign).to_i32()
+}
+
+priv fn power_of_ten(n: u32) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(10).pow(n) }
+
+/// `a / b` to the nearest whole number, half to even.
+priv fn divide_even(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let (whole, rest) = a.div_rem(b)?
+    let twice = rest.abs().add(rest.abs())
+    let size = b.abs()
+    let odd = whole.bit_and(std.bigint.BigInt.one()).is_zero() == false
+    if twice > size || (twice == size && odd) {
+        let step = if a.is_neg() != b.is_neg() { std.bigint.BigInt.from_i64(-1) } else { std.bigint.BigInt.one() }
+        return whole.add(step)
+    }
+    whole
+}

@@ -1,0 +1,113 @@
+/// Lists of locations that map makers bring along: a map, a list from one, or a CSV file.
+namespace vali.places
+
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+pub struct Places {
+    pub lat: Vec<f64> = []
+    pub lng: Vec<f64> = []
+    /// Each location's tags, with line breaks around them.
+    pub tags: Vec<str> = []
+}
+
+pub fn Places.len(p: Places) -> u64 { p.lat.len() }
+
+/// Whether a location has exactly this tag.
+pub fn Places.has_tag(p: Places, i: u64, tag: str) -> bool { p.tags[i].contains("\n$tag\n") }
+
+pub fn read(path: str, bytes: [u8]) -> Places fails { Invalid } {
+    if path.ends_with(".csv") { return read_csv(bytes)? }
+    let places = Places {}
+    try { read_json(bytes, mut places)?; () } catch {
+        std.json.Bad { at, expected, .. } => fail Invalid { message: "Expected $expected at byte $at." }
+    }
+    places
+}
+
+/// Lines of latitude and longitude, and anything after them.
+priv fn read_csv(bytes: [u8]) -> Places fails { Invalid } {
+    let places = Places {}
+    let number: u64 = 0
+    for line in std.text.split(std.text.from_utf8_lossy(bytes), "\n") {
+        number += 1
+        if line.trim().len() <= 2 { continue }
+        let parts = line.split(",")
+        let lat: Option<f64> = if parts.len() >= 2 { try std.num.parse_f64(parts[0].trim()) } else { .None }
+        let lng: Option<f64> = if parts.len() >= 2 { try std.num.parse_f64(parts[1].trim()) } else { .None }
+        if lat is .Some(lat) {
+            if lng is .Some(lng) {
+                places.lat.push(lat)
+                places.lng.push(lng)
+                places.tags.push("")
+                continue
+            }
+        }
+        fail Invalid { message: "Line $number isn't a latitude and a longitude with a comma between." }
+    }
+    places
+}
+
+/// Either the list itself or an object with it in `customCoordinates`.
+priv fn read_json(bytes: [u8], mut places: Places) fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    if p.peek_kind()? == .Array { return read_list(mut p, mut places)? }
+    p.enter_object()?
+    while true {
+        let .Some(key) = p.next_field_key()? else { break }
+        if is_key(key, "customcoordinates") { read_list(mut p, mut places)? } else { p.skip_value()? }
+    }
+}
+
+priv fn is_key(raw: [u8], name: str) -> bool { std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(raw), name) }
+
+priv fn read_list(mut p: std.json.Pull, mut places: Places) fails { std.json.Bad } {
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let lat: Option<f64> = .None
+        let lng: Option<f64> = .None
+        let tags = ""
+        p.enter_object()?
+        while true {
+            let .Some(raw) = p.next_field_key()? else { break }
+            let (is_lat, is_lng, is_extra) = (is_key(raw, "lat"), is_key(raw, "lng"), is_key(raw, "extra"))
+            if p.peek_kind()? == .Null {
+                p.skip_value()?
+            } else if is_lat {
+                lat = .Some(p.read_f64()?)
+            } else if is_lng {
+                lng = .Some(p.read_f64()?)
+            } else if is_extra {
+                tags = read_tags(mut p)?
+            } else {
+                p.skip_value()?
+            }
+        }
+        // Without a position it isn't on the map.
+        if lat is .Some(lat) {
+            if lng is .Some(lng) {
+                places.lat.push(lat)
+                places.lng.push(lng)
+                places.tags.push(tags)
+            }
+        }
+    }
+}
+
+priv fn read_tags(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    let tags = "\n"
+    p.enter_object()?
+    while true {
+        let .Some(raw) = p.next_field_key()? else { break }
+        let is_tags = is_key(raw, "tags")
+        if !is_tags || p.peek_kind()? == .Null {
+            p.skip_value()?
+            continue
+        }
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) { tags = "$tags${p.read_str()?}\n" }
+    }
+    tags
+}

@@ -1,0 +1,106 @@
+namespace vali.live
+
+/// A definition that was checked, and what follows from it.
+pub struct Plan {
+    pub d: vali.definition.Live
+    pub google: vali.google.Options
+    pub condition: vali.panos.Condition
+    pub tags: vali.tags.Tags
+    /// The first and the last month, counted from year 0.
+    pub from: Option<i32>
+    pub to: Option<i32>
+}
+
+/// The zooms that Street View has.
+const MIN_ZOOM: f64 = 0.435
+const MAX_ZOOM: f64 = 3.36
+
+/// Checks a definition before any work is done, so that a mistake gets an explanation.
+priv fn plan(move d: vali.definition.Live) -> Plan fails { Stopped } {
+    check_countries(d)?
+    check_view(d)?
+    if d.min_distance is .Some(metres) {
+        if metres < 1 || metres.to_i64() > vali.spacing.FURTHEST { fail refuse("distribution.minMinDistance must be a positive number of metres, up to ${vali.text.thousands(vali.spacing.FURTHEST)}.") }
+    }
+    if d.overshoot < 1 { fail refuse("distribution.overshootFactor must be at least 1.") }
+    if d.box_precision < 0 || d.box_precision > 9 { fail refuse("boxPrecision must be between 0 and 9.") }
+    if d.parallel < 1 { fail refuse("parallelRequests must be larger than 0.") }
+    if d.radius < 5 { fail refuse("radius must be at least 5.") }
+    if d.batch_size < 1 { fail refuse("batchSize must be larger than 0.") }
+    if !["", "Official", "Unofficial", "All"].any({ name => name == d.coverage }) { fail refuse("acceptedCoverage must be empty, Official, Unofficial or All.") }
+    if !["", "AllowForAll", "DisallowInCountriesWithDecentOtherCoverage"].any({ name => name == d.bad_cam }) {
+        fail refuse("badCamStrategy must be empty, AllowForAll or DisallowInCountriesWithDecentOtherCoverage.")
+    }
+
+    let unknown = vali.tags.not_from_google(d.tags)
+    if !unknown.is_empty() {
+        fail refuse("Invalid location tag(s): ${std.text.join(unknown, ", ")}. Here there can be CountryCode, Subdivision, Year, Month, YearMonth, Season, Elevation, ArrowCount, DescriptionLength, PanoramaCount, IsScout, ResolutionHeight, Heading and DrivingDirectionAngle, and ranges such as Year-5.")
+    }
+    let from = month(d.from, "fromDate")?
+    let to = month(d.to, "toDate")?
+    if (from ?? 0) > (to ?? std.i32.MAX) { fail refuse("fromDate must not be after toDate.") }
+    let condition = try { vali.panos.Condition.read(d.filter)? } catch {
+        vali.expr.Invalid { message } => fail refuse("Invalid filter ${d.filter}\n$message")
+    }
+    let strategy = if d.strategy == "" || d.strategy == "None" { "Newest" } else { d.strategy.clone() }
+    let .Some((strategy, first, last)) = vali.google.read_strategy(strategy) else {
+        fail refuse("panoSelectionStrategy must be empty or ${vali.google.strategy_choices()}.")
+    }
+    let google = vali.google.Options {
+        radius: d.radius
+        strategy
+        from: first
+        to: last
+        needs_description: d.needs_description
+        avoids_bad_cam: d.bad_cam == "DisallowInCountriesWithDecentOtherCoverage"
+        links: d.links
+        parallel: d.parallel.to_u64()
+    }
+    let tags = vali.tags.read(d.tags)
+    Plan { d, google, condition, tags, from, to }
+}
+
+priv fn refuse(message: str) -> Stopped { Stopped { message: message.clone() } }
+
+priv fn check_countries(d: vali.definition.Live) fails { Stopped } {
+    if d.countries.is_empty() { fail refuse("No country specified. Specify at least one country in 'countries'.") }
+    let unknown = [code.clone() for code in d.countries.keys() if vali.data.country_name(code) == ""]
+    if !unknown.is_empty() { fail refuse("Invalid country code(s): ${std.text.join(unknown, ", ")}") }
+    if d.countries.values_view().any({ count => count < 1 }) { fail refuse("countries must say how many locations to find in each country, at least 1.") }
+}
+
+/// Checks which way to look, and how closely.
+priv fn check_view(d: vali.definition.Live) fails { Stopped } {
+    if !["", "DrivingDirection", "Random"].any({ name => name == d.heading_mode }) { fail refuse("headingMode must be empty, 'DrivingDirection' or 'Random'.") }
+    if d.heading_mode == "Random" && d.heading_delta is .Some(_) { fail refuse("Specifying 'headingDelta' when headingMode is Random does not work.") }
+    let delta = d.heading_delta ?? 0
+    if delta < 0 || delta > 359 { fail refuse("headingDelta must be between 0 and 359.") }
+
+    if d.pitch_mode != "" && d.pitch_mode != "Random" { fail refuse("pitchMode must be empty or 'Random'.") }
+    let has_pitch_range = d.pitch_min is .Some(_) || d.pitch_max is .Some(_)
+    if d.pitch_mode == "Random" && d.pitch is .Some(_) { fail refuse("Specifying 'pitch' when pitchMode is Random does not work.") }
+    if d.pitch_mode != "Random" && has_pitch_range { fail refuse("Specifying 'randomPitchMin' or 'randomPitchMax' when pitchMode is not Random does not work.") }
+    let (low, high) = (d.pitch_min ?? -89, d.pitch_max ?? 89)
+    if low < -89 || high > 89 || low > high { fail refuse("randomPitchMin and randomPitchMax must be between -89 and 89, the smaller one first.") }
+
+    if d.zoom_mode != "" && d.zoom_mode != "Random" { fail refuse("zoomMode must be empty or 'Random'.") }
+    let has_zoom_range = d.zoom_min is .Some(_) || d.zoom_max is .Some(_)
+    if d.zoom_mode == "Random" && d.zoom is .Some(_) { fail refuse("Specifying 'zoom' when zoomMode is Random does not work.") }
+    if d.zoom_mode != "Random" && has_zoom_range { fail refuse("Specifying 'randomZoomMin' or 'randomZoomMax' when zoomMode is not Random does not work.") }
+    let (near, far) = (d.zoom_min ?? MIN_ZOOM, d.zoom_max ?? MAX_ZOOM)
+    if near < MIN_ZOOM || far > MAX_ZOOM || near > far { fail refuse("randomZoomMin and randomZoomMax must be between $MIN_ZOOM and $MAX_ZOOM, the smaller one first.") }
+}
+
+/// Reads a month such as `2015-06`, counted from year 0.
+priv fn month(text: str, property: str) -> Option<i32> fails { Stopped } {
+    if text == "" { return .None }
+    let parts = text.split("-")
+    if parts.len() == 2 && parts[0].len() == 4 && parts[1].len() == 2 {
+        if vali.text.parse_int(parts[0]) is .Some(year) {
+            if vali.text.parse_int(parts[1]) is .Some(month) {
+                if year > 0 && month >= 1 && month <= 12 { return .Some(year * 12 + month - 1) }
+            }
+        }
+    }
+    fail refuse("$property must be a month in the format yyyy-mm, such as 2015-06.")
+}

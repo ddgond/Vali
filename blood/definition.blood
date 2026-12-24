@@ -1,0 +1,415 @@
+/// A map definition: what someone writes in JSON to describe the map they want.
+namespace vali.definition
+
+/// A setting for the whole map, with replacements for some countries and some of their subdivisions.
+pub struct Scoped<T: std.Discard> {
+    pub map: T
+    pub countries: Map<str, T> = Map.new()
+    pub subdivisions: Map<str, Map<str, T>> = Map.new()
+}
+
+/// The most specific setting there is: the subdivision's, else the country's, else the map's.
+pub fn Scoped.pick<T>(s: Scoped<T>, country: str, subdivision: str) -> view T from { s } {
+    if s.subdivisions.get_view(country) is .Some(subdivisions) {
+        if subdivisions.get_view(subdivision) is .Some(found) { return found }
+    }
+    if s.countries.get_view(country) is .Some(found) { return found }
+    s.map
+}
+
+/// Calls `f` with the setting everywhere it's given.
+pub fn Scoped.for_each<T>(s: Scoped<T>, f: |T| -> () fails E) fails E {
+    f(s.map)?
+    s.countries.for_each { _, value => f(value)? }
+    s.subdivisions.for_each { _, by_code => by_code.for_each { _, value => f(value)? } }
+}
+
+/// The setting after `f` has changed it everywhere it's given.
+pub fn Scoped.map<T: std.Storable>(move s: Scoped<T>, f: |move T| -> T) -> Scoped<T> {
+    Scoped {
+        map: f(move s.map)
+        countries: std.Map.map_values(move s.countries) { move value => f(move value) }
+        subdivisions: std.Map.map_values(move s.subdivisions) { move by_code =>
+            std.Map.map_values(move by_code) { move value => f(move value) }
+        }
+    }
+}
+
+pub struct Definition {
+    pub country_codes: Vec<str> = []
+    pub subdivision_inclusions: Map<str, Vec<str>> = Map.new()
+    pub subdivision_exclusions: Map<str, Vec<str>> = Map.new()
+    pub country_distribution: Map<str, i32> = Map.new()
+    pub subdivision_distribution: Map<str, Map<str, i32>> = Map.new()
+    pub strategy: Strategy = Strategy {}
+    pub filters: Scoped<str> = Scoped { map: "" }
+    pub proximity: Scoped<Proximity> = Scoped { map: Proximity {} }
+    pub geometry: Scoped<Vec<GeometryFilter>> = Scoped { map: [] }
+    pub neighbors: Vec<NeighborFilter> = []
+    pub preferences: Scoped<Vec<Preference>> = Scoped { map: [] }
+    pub probability: Scoped<Probability> = Scoped { map: Probability {} }
+    pub named_expressions: Map<str, str> = Map.new()
+    pub used_locations: Vec<str> = []
+    pub default_filters: bool = false
+    pub external_data: Vec<str> = []
+    pub country_external_data: Map<str, Vec<str>> = Map.new()
+    pub grids: Map<str, str> = Map.new()
+    pub output: Output = Output {}
+}
+
+/// How locations are spread over the map.
+pub struct Strategy {
+    pub key: str = ""
+    pub goal: i32 = 0
+    pub min_min_distance: i32 = 0
+    pub fixed_min_distance: i32 = 0
+    pub single_countries: Vec<str> = []
+    pub weights_from_map: str = ""
+    pub density_tuning: f64 = 0.6
+    pub density_cluster_size: i32 = 3
+}
+
+/// Keeps locations near the points in a file.
+@derive(Eq, Show)
+pub struct Proximity {
+    pub path: str = ""
+    pub radius: i32 = 0
+}
+
+/// Keeps locations inside or outside the areas in a GeoJSON file.
+@derive(Eq, Show)
+pub struct GeometryFilter {
+    pub path: str = ""
+    /// `include` or `exclude`. Anything but `exclude` includes.
+    pub inclusion: str = ""
+    /// `union` or `intersection`.
+    pub combination: str = ""
+    /// Built-in GeoJSON to use instead of a file.
+    pub built_in: str = ""
+}
+
+/// Keeps locations by what's around them.
+@derive(Eq, Show)
+pub struct NeighborFilter {
+    pub radius: i32 = 0
+    pub expression: str = ""
+    pub limit: Option<i32> = .None
+    pub bound: str = ""
+    pub each_direction: bool = false
+}
+
+/// Reserves a share of a subdivision's locations for those that match an expression.
+pub struct Preference {
+    pub expression: str = ""
+    pub percentage: Option<i32> = .None
+    pub fill: bool = false
+    pub tag: str = ""
+    pub min_min_distance: Option<i32> = .None
+    pub proximity: Proximity = Proximity {}
+    pub geometry: Vec<GeometryFilter> = []
+    pub neighbors: Vec<NeighborFilter> = []
+}
+
+/// Makes some locations likelier to be picked than others.
+pub struct Probability {
+    pub default_weight: i32 = 0
+    pub overrides: Vec<WeightOverride> = []
+}
+
+pub struct WeightOverride {
+    pub expression: str = ""
+    pub weight: i32 = 0
+}
+
+/// Every neighbour filter in a definition: the map's own and those of its preferences.
+pub fn all_neighbor_filters(d: Definition) -> Vec<NeighborFilter> {
+    let out = d.neighbors.clone()
+    d.preferences.for_each { preferences =>
+        for p in preferences { out.append_move(p.neighbors.clone()) }
+    }
+    out
+}
+
+/// What the finished map file holds.
+pub struct Output {
+    pub tags: Vec<str> = []
+    pub pano_id_countries: Vec<str> = []
+    pub heading: str = ""
+    pub country_headings: Map<str, str> = Map.new()
+    pub zoom: Option<f64> = .None
+    pub pitch: Option<f64> = .None
+    /// Which panorama to use at every place, or "" for the ones in the data. Others have to be looked
+    /// up at Google, which is what the rest is about.
+    pub pano_strategy: str = ""
+    /// A condition that those panoramas have to meet.
+    pub pano_condition: str = ""
+    /// How many to look up at once.
+    pub pano_parallel: i32 = 100
+    pub panning: Map<str, Panning> = Map.new()
+}
+
+/// Whether the locations have to be looked up at Google.
+pub fn Output.is_verified(o: Output) -> bool { o.pano_strategy != "" && o.pano_strategy != "None" }
+
+/// Which way to face in a country, compared with the car.
+pub struct Panning {
+    pub usual: str = ""
+    /// Conditions, and which way to face where they hold.
+    pub cases: Vec<(str, str)> = []
+}
+
+/// Reads a definition that `vali.json.parse` accepted.
+pub fn read(v: std.json.Value) -> Definition fails { vali.json.Invalid } {
+    let d = Definition {}
+    each_property(v, "") { name, v, at =>
+        match name {
+            "countrycodes" => d.country_codes = strings(v, at)?
+            "subdivisioninclusions" => d.subdivision_inclusions = by_name(v, at) { v, at => strings(v, at)? }?
+            "subdivisionexclusions" => d.subdivision_exclusions = by_name(v, at) { v, at => strings(v, at)? }?
+            "countrydistribution" => d.country_distribution = by_name(v, at) { v, at => int(v, at)? }?
+            "subdivisiondistribution" => d.subdivision_distribution = by_subdivision(v, at) { v, at => int(v, at)? }?
+            "distributionstrategy" => d.strategy = strategy(v, at)?
+            "globallocationfilter" => d.filters.map = text(v, at)?
+            "countrylocationfilters" => d.filters.countries = by_name(v, at) { v, at => text(v, at)? }?
+            "subdivisionlocationfilters" => d.filters.subdivisions = by_subdivision(v, at) { v, at => text(v, at)? }?
+            "proximityfilter" => d.proximity.map = proximity(v, at)?
+            "countryproximityfilters" => d.proximity.countries = by_name(v, at) { v, at => proximity(v, at)? }?
+            "subdivisionproximityfilters" => d.proximity.subdivisions = by_subdivision(v, at) { v, at => proximity(v, at)? }?
+            "geometryfilters" => d.geometry.map = geometries(v, at)?
+            "countrygeometryfilters" => d.geometry.countries = by_name(v, at) { v, at => geometries(v, at)? }?
+            "subdivisiongeometryfilters" => d.geometry.subdivisions = by_subdivision(v, at) { v, at => geometries(v, at)? }?
+            "neighborfilters" => d.neighbors = neighbors(v, at)?
+            "globallocationpreferencefilters" => d.preferences.map = preferences(v, at)?
+            "countrylocationpreferencefilters" => d.preferences.countries = by_name(v, at) { v, at => preferences(v, at)? }?
+            "subdivisionlocationpreferencefilters" => d.preferences.subdivisions = by_subdivision(v, at) { v, at => preferences(v, at)? }?
+            "globallocationprobability" => d.probability.map = probability(v, at)?
+            "countrylocationprobabilities" => d.probability.countries = by_name(v, at) { v, at => probability(v, at)? }?
+            "subdivisionlocationprobabilities" => d.probability.subdivisions = by_subdivision(v, at) { v, at => probability(v, at)? }?
+            "namedexpressions" => d.named_expressions = by_name(v, at) { v, at => text(v, at)? }?
+            "usedlocationspaths" => d.used_locations = strings(v, at)?
+            "enabledefaultlocationfilters" => d.default_filters = bool(v, at)?
+            "globalexternaldatafiles" => d.external_data = strings(v, at)?
+            "countryexternaldatafiles" => d.country_external_data = by_name(v, at) { v, at => strings(v, at)? }?
+            "gridfiles" => d.grids = by_name(v, at) { v, at => text(v, at)? }?
+            "output" => d.output = output(v, at)?
+            _ => ()
+        }
+    }?
+    d
+}
+
+priv fn strategy(v: std.json.Value, at: str) -> Strategy fails { vali.json.Invalid } {
+    let s = Strategy {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "key" => s.key = text(v, at)?
+            "locationcountgoal" => s.goal = int(v, at)?
+            "minmindistance" => s.min_min_distance = int(v, at)?
+            "fixedmindistance" => s.fixed_min_distance = int(v, at)?
+            "treatcountriesassinglesubdivision" => s.single_countries = strings(v, at)?
+            "countrydistributionfrommap" => s.weights_from_map = text(v, at)?
+            "coveragedensitytuningfactor" => s.density_tuning = number(v, at)?
+            "coveragedensityclustersize" => s.density_cluster_size = int(v, at)?
+            _ => ()
+        }
+    }?
+    s
+}
+
+priv fn output(v: std.json.Value, at: str) -> Output fails { vali.json.Invalid } {
+    let o = Output {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "locationtags" => o.tags = strings(v, at)?
+            "panoidcountrycodes" => o.pano_id_countries = strings(v, at)?
+            "globalheadingexpression" => o.heading = text(v, at)?
+            "countryheadingexpressions" => o.country_headings = by_name(v, at) { v, at => text(v, at)? }?
+            "globalzoom" => o.zoom = .Some(number(v, at)?)
+            "globalpitch" => o.pitch = .Some(number(v, at)?)
+            "panoverificationstrategy" => o.pano_strategy = text(v, at)?
+            "panoverificationexpression" => o.pano_condition = text(v, at)?
+            "panoverificationparallelism" => o.pano_parallel = int(v, at)?
+            "countrypanoverificationpanning" => o.panning = by_name(v, at) { v, at => panning(v, at)? }?
+            _ => ()
+        }
+    }?
+    o
+}
+
+priv fn panning(v: std.json.Value, at: str) -> Panning fails { vali.json.Invalid } {
+    let p = Panning {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "defaultpanning" => p.usual = text(v, at)?
+            "panningexpressions" => p.cases = list(v, at) { v, at =>
+                let (expression, panning) = ("", "")
+                each_property(v, at) { name, v, at =>
+                    match name {
+                        "expression" => expression = text(v, at)?
+                        "panning" => panning = text(v, at)?
+                        _ => ()
+                    }
+                }?
+                (expression, panning)
+            }?
+            _ => ()
+        }
+    }?
+    p
+}
+
+priv fn proximity(v: std.json.Value, at: str) -> Proximity fails { vali.json.Invalid } {
+    let p = Proximity {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "locationspath" => p.path = text(v, at)?
+            "radius" => p.radius = int(v, at)?
+            _ => ()
+        }
+    }?
+    p
+}
+
+priv fn geometries(v: std.json.Value, at: str) -> Vec<GeometryFilter> fails { vali.json.Invalid } {
+    list(v, at) { v, at =>
+        let g = GeometryFilter {}
+        each_property(v, at) { name, v, at =>
+            match name {
+                "filepath" => g.path = text(v, at)?
+                "inclusionmode" => g.inclusion = text(v, at)?
+                "combinationmode" => g.combination = text(v, at)?
+                _ => ()
+            }
+        }?
+        g
+    }?
+}
+
+priv fn neighbors(v: std.json.Value, at: str) -> Vec<NeighborFilter> fails { vali.json.Invalid } {
+    list(v, at) { v, at =>
+        let f = NeighborFilter {}
+        each_property(v, at) { name, v, at =>
+            match name {
+                "radius" => f.radius = int(v, at)?
+                "expression" => f.expression = text(v, at)?
+                "limit" => f.limit = .Some(int(v, at)?)
+                "bound" => f.bound = text(v, at)?
+                "checkeachcardinaldirectionseparately" => f.each_direction = bool(v, at)?
+                _ => ()
+            }
+        }?
+        f
+    }?
+}
+
+priv fn preferences(v: std.json.Value, at: str) -> Vec<Preference> fails { vali.json.Invalid } {
+    list(v, at) { v, at =>
+        let p = Preference {}
+        let has_expression = false
+        each_property(v, at) { name, v, at =>
+            match name {
+                "expression" => {
+                    p.expression = text(v, at)?
+                    has_expression = true
+                }
+                "percentage" => p.percentage = .Some(int(v, at)?)
+                "fill" => p.fill = bool(v, at)?
+                "locationtag" => p.tag = text(v, at)?
+                "minmindistance" => p.min_min_distance = .Some(int(v, at)?)
+                "proximityfilter" => p.proximity = proximity(v, at)?
+                "geometryfilters" => p.geometry = geometries(v, at)?
+                "neighborfilters" => p.neighbors = neighbors(v, at)?
+                _ => ()
+            }
+        }?
+        if !has_expression { fail vali.json.Invalid { message: "$at needs an 'expression'." } }
+        p
+    }?
+}
+
+priv fn probability(v: std.json.Value, at: str) -> Probability fails { vali.json.Invalid } {
+    let p = Probability {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "defaultweight" => p.default_weight = int(v, at)?
+            "weightoverrides" => p.overrides = list(v, at) { v, at => weight_override(v, at)? }?
+            _ => ()
+        }
+    }?
+    p
+}
+
+priv fn weight_override(v: std.json.Value, at: str) -> WeightOverride fails { vali.json.Invalid } {
+    let o = WeightOverride {}
+    each_property(v, at) { name, v, at =>
+        match name {
+            "expression" => o.expression = text(v, at)?
+            "weight" => o.weight = int(v, at)?
+            _ => ()
+        }
+    }?
+    o
+}
+
+/// Calls `f` with each property that isn't null: its name in lower case, its value, and where it
+/// is, for messages.
+priv fn each_property(v: std.json.Value, at: str, f: (str, std.json.Value, str) -> () fails E) fails { vali.json.Invalid, E } {
+    let .Object { keys, values } = v else { fail wrong(at, "an object") }
+    for i in 0..keys.len() {
+        if values[i].is_null() { continue }
+        f(std.text.ascii_lower_str(keys[i]), values[i], if at == "" { keys[i].clone() } else { "$at.${keys[i]}" })?
+    }
+}
+
+/// An object whose names mean something, such as country codes, with each value read by `f`.
+priv fn by_name<T>(v: std.json.Value, at: str, f: (std.json.Value, str) -> T from {} fails E) -> Map<str, T> fails { vali.json.Invalid, E } {
+    let .Object { keys, values } = v else { fail wrong(at, "an object") }
+    let out: Map<str, T> = Map.new()
+    for i in 0..keys.len() {
+        if values[i].is_null() { continue }
+        out.insert(keys[i].clone(), f(values[i], "$at.${keys[i]}")?)
+    }
+    out
+}
+
+/// An object of countries, each an object of subdivisions, with each value read by `f`.
+priv fn by_subdivision<T>(v: std.json.Value, at: str, f: (std.json.Value, str) -> T from {} fails E) -> Map<str, Map<str, T>> fails { vali.json.Invalid, E } {
+    by_name(v, at) { v, at => by_name(v, at, f)? }?
+}
+
+priv fn list<T>(v: std.json.Value, at: str, f: (std.json.Value, str) -> T from {} fails E) -> Vec<T> fails { vali.json.Invalid, E } {
+    let .List { items } = v else { fail wrong(at, "a list") }
+    let out: Vec<T> = []
+    for i in 0..items.len() { out.push(f(items[i], "$at[$i]")?) }
+    out
+}
+
+priv fn strings(v: std.json.Value, at: str) -> Vec<str> fails { vali.json.Invalid } {
+    list(v, at) { v, at => text(v, at)? }?
+}
+
+priv fn text(v: std.json.Value, at: str) -> str fails { vali.json.Invalid } {
+    let .Some(s) = v.as_str() else { fail wrong(at, "a string") }
+    s
+}
+
+priv fn bool(v: std.json.Value, at: str) -> bool fails { vali.json.Invalid } {
+    let .Some(b) = v.as_bool() else { fail wrong(at, "true or false") }
+    b
+}
+
+priv fn number(v: std.json.Value, at: str) -> f64 fails { vali.json.Invalid } {
+    let .Some(x) = v.as_f64() else { fail wrong(at, "a number") }
+    x
+}
+
+priv fn int(v: std.json.Value, at: str) -> i32 fails { vali.json.Invalid } {
+    if v is .Number { value } {
+        if vali.text.parse_int(value.text) is .Some(n) { return n }
+    }
+    fail wrong(at, "a whole number")
+}
+
+priv fn wrong(at: str, expected: str) -> vali.json.Invalid {
+    vali.json.Invalid { message: if at == "" { "The JSON file must be $expected." } else { "$at must be $expected." } }
+}

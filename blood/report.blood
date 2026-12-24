@@ -1,0 +1,82 @@
+/// What the console says about how a map turned out.
+namespace vali.report
+
+/// How many locations a region got, and how many it should have.
+pub struct Outcome {
+    pub country: str
+    /// The subdivision, or "" if it isn't about a single one.
+    pub subdivision: str
+    pub produced: i64
+    /// 0 or less if there's no goal.
+    pub goal: i64
+}
+
+/// Whether a region is so far below its goal that it's worth saying.
+priv fn is_short(produced: i64, goal: i64) -> bool { goal - produced >= 3 && (goal - produced) * 20 >= goal }
+
+priv fn percent(part: i64, whole: i64) -> i64 {
+    if whole <= 0 { return 0 }
+    (100.0 * part.to_f64() / whole.to_f64()).round_ties_even().to_i64()
+}
+
+priv fn left(n: i64, width: u64) -> str { vali.text.pad_left(vali.text.thousands(n), width) }
+
+priv fn right(n: i64, width: u64) -> str { vali.text.pad_right(vali.text.thousands(n), width) }
+
+/// The line for a region that's done.
+pub fn line(label: str, produced: i64, goal: i64) -> str {
+    let start = "[done] ${vali.text.pad_right(label, 8)}"
+    if goal <= 0 { return "$start ${left(produced, 7)}" }
+    let counts = "${left(produced, 6)}/${right(goal, 6)}"
+    if is_short(produced, goal) { return "$start $counts -${goal - produced} (-${percent(goal - produced, goal)}%)" }
+    "$start $counts ${percent(produced, goal)}%"
+}
+
+/// The regions that are short of their goal, the worst first.
+pub fn summary(outcomes: Vec<Outcome>, subdivisions: Map<str, Vec<vali.data.Subdivision>>) -> str {
+    let countries: Vec<str> = []
+    for o in outcomes {
+        if is_short(o.produced, o.goal) && !countries.contains(o.country) { countries.push(o.country.clone()) }
+    }
+    if countries.is_empty() { return "All regions met their goal (within 5%).\n" }
+    // How many are missing in all regions of a country that are short.
+    let missing: Vec<i64> = []
+    for country in countries {
+        let sum: i64 = 0
+        for o in outcomes {
+            if o.country == country && is_short(o.produced, o.goal) { sum += o.goal - o.produced }
+        }
+        missing.push(sum)
+    }
+    let order: Vec<u64> = Vec.from_fn(countries.len()) { i => i }
+    order.sort_by { a, b => missing[b].cmp(missing[a]) }
+    let out = "Regions short of goal (≥5% and ≥3 below target):\n"
+    for i in order {
+        let country = countries[i].clone()
+        let (produced, goal): (i64, i64) = (0, 0)
+        let short: Vec<(i64, str)> = []
+        for o in outcomes {
+            if o.country != country { continue }
+            produced += o.produced
+            goal += o.goal
+            if !is_short(o.produced, o.goal) { continue }
+            let label = if o.subdivision == "" { country.clone() } else { o.subdivision.clone() }
+            let name = name_of(subdivisions, country, o.subdivision)
+            let gap = o.goal - o.produced
+            short.push((gap, "    ${vali.text.pad_right(label, 8)} ${left(o.produced, 5)} / ${right(o.goal, 5)} -$gap (-${percent(gap, o.goal)}%)${if name == "" { "" } else { "  $name" }}\n"))
+        }
+        short.sort_by { a, b => b.0.cmp(a.0) }
+        out.push("  $country  ${left(produced, 6)} / ${right(goal, 6)} -${goal - produced} (-${percent(goal - produced, goal)}%)\n")
+        for (_, line) in short { out.push(line) }
+    }
+    out
+}
+
+priv fn name_of(subdivisions: Map<str, Vec<vali.data.Subdivision>>, country: str, code: str) -> str {
+    if subdivisions.get_view(country) is .Some(all) {
+        for s in all.view_of() {
+            if s.code == code { return s.name.clone() }
+        }
+    }
+    ""
+}

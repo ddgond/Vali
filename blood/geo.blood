@@ -1,0 +1,117 @@
+/// Distances and grid cells on the globe. The formulas are the C# `Extensions` and `Hasher`
+/// ones, so both programs agree on which points are neighbours.
+namespace vali.geo
+
+/// Degrees to radians.
+pub const DEG_TO_RAD: f64 = 0.017453292519943295
+
+const HALF_DEG_TO_RAD: f64 = 0.017453292519943295 * 0.5
+
+/// Metres along one degree of latitude.
+pub const METRES_PER_DEGREE: f64 = 6371137.0 * 3.141592653589793 / 180.0
+
+const METRES_PER_DEGREE_SQUARED: f64 = 6371137.0 * 0.017453292519943295 * (6371137.0 * 0.017453292519943295)
+
+const INVERSE_LAT_METRES_SQUARED: f64 = 1.0 / (110000.0 * 110000.0)
+
+/// Whether two points are nearer than the distance whose square is `limit`, in square metres
+/// (equirectangular approximation).
+@inline
+pub fn closer_than(lat1: f64, lng1: f64, lat2: f64, lng2: f64, limit: f64) -> bool {
+    let dlat = lat2 - lat1
+    if dlat * dlat > limit * INVERSE_LAT_METRES_SQUARED { return false }
+    let x = (lng2 - lng1) * std.f64.cos((lat1 + lat2) * HALF_DEG_TO_RAD)
+    METRES_PER_DEGREE_SQUARED * (x * x + dlat * dlat) < limit
+}
+
+/// Geohash cell sizes, by the number of base-32 characters they'd take.
+@derive(Copy, Eq)
+pub enum Precision {
+    /// About 156 x 156 km.
+    Three
+    /// About 39 x 20 km.
+    Four
+    /// About 5 x 5 km.
+    Five
+    /// About 1 x 1 km.
+    Six
+}
+
+/// How many cells a precision has: `cols` around the globe, `rows` from pole to pole.
+@derive(Copy)
+pub struct Cells {
+    pub cols: u64
+    pub rows: u64
+}
+
+pub fn Cells.of(p: Precision) -> Cells {
+    match p {
+        .Three => Cells { cols: 256, rows: 128 }
+        .Four => Cells { cols: 1024, rows: 1024 }
+        .Five => Cells { cols: 8192, rows: 4096 }
+        .Six => Cells { cols: 32768, rows: 32768 }
+    }
+}
+
+/// The cells of a geohash with this many base-32 characters, from 1 to 12.
+pub fn Cells.of_length(characters: u64) -> Cells {
+    let bits = characters * 5
+    Cells { cols: 1u64 << (bits - bits / 2), rows: 1u64 << (bits / 2) }
+}
+
+/// A random point in the cell that a point is in, anywhere in it equally likely.
+pub fn Cells.random_near(c: Cells, lat: f64, lng: f64, mut rng: std.rand.Rng) -> (f64, f64) {
+    let (height, width) = (180.0 / c.rows.to_f64(), 360.0 / c.cols.to_f64())
+    let (south, west) = (c.row(lat).to_f64() * height - 90.0, c.col(lng).to_f64() * width - 180.0)
+    random_between(south, south + height, west, west + width, mut rng)
+}
+
+/// A random point between these latitudes and longitudes, with no part of the ground likelier than
+/// another.
+pub fn random_between(south: f64, north: f64, west: f64, east: f64, mut rng: std.rand.Rng) -> (f64, f64) {
+    let (low, high) = (std.f64.sin(south * DEG_TO_RAD), std.f64.sin(north * DEG_TO_RAD))
+    let lat = std.f64.asin(low + rng.unit() * (high - low)) / DEG_TO_RAD
+    (lat, west + rng.unit() * (east - west))
+}
+
+/// The row of cells that a latitude is in, from the south.
+@inline
+pub fn Cells.row(c: Cells, lat: f64) -> u64 {
+    let row = ((lat + 90.0) / 180.0 * c.rows.to_f64()).to_u64()
+    if row >= c.rows { c.rows - 1 } else { row }
+}
+
+/// The column that a longitude is in, from the west.
+@inline
+pub fn Cells.col(c: Cells, lng: f64) -> u64 {
+    let col = ((lng + 180.0) / 360.0 * c.cols.to_f64()).to_u64()
+    if col >= c.cols { c.cols - 1 } else { col }
+}
+
+/// The number of the cell that a point is in. Cells count from west to east, row after row.
+@inline
+pub fn Cells.cell(c: Cells, lat: f64, lng: f64) -> u64 { c.row(lat) * c.cols + c.col(lng) }
+
+/// The cells around a cell, as far as they're on the map.
+pub fn Cells.neighbours(c: Cells, cell: u64) -> Vec<u64> {
+    let (row, col) = (cell / c.cols, cell % c.cols)
+    let out: Vec<u64> = []
+    for r in (if row > 0 { row - 1 } else { 0 })..row + 2 {
+        for k in (if col > 0 { col - 1 } else { 0 })..col + 2 {
+            if r < c.rows && k < c.cols && (r != row || k != col) { out.push(r * c.cols + k) }
+        }
+    }
+    out
+}
+
+/// How many parts `part` cuts a cell into.
+pub const PARTS: u64 = 256
+
+/// Like `col`, but with every cell cut into `PARTS` from west to east.
+@inline
+pub fn Cells.part(c: Cells, lng: f64) -> u64 {
+    let x = (lng + 180.0) / 360.0 * c.cols.to_f64()
+    let col = c.col(lng)
+    let part = ((x - col.to_f64()) * PARTS.to_f64()).to_u64()
+    col * PARTS + (if part >= PARTS { PARTS - 1 } else { part })
+}

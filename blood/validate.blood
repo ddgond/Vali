@@ -1,0 +1,295 @@
+/// Checks a definition before any work is done, so that a mistake gets an explanation.
+namespace vali.validate
+
+/// Why a definition can't be used.
+@derive(Eq, Show)
+pub struct Refused {
+    pub message: str
+}
+
+/// The ways to distribute locations.
+pub const STRATEGIES: [str; 4] = [
+    "FixedCountByMaxMinDistance"
+    "MaxCountByFixedMinDistance"
+    "EvenlyByDistanceWithinCountry"
+    "FixedCountByCoverageDensity"
+]
+
+pub fn check(d: vali.definition.Definition) needs { std.sys.Fs } fails { Refused } {
+    let subdivisions = vali.data.subdivisions()
+    check_countries(d)?
+    check_distribution(d, subdivisions)?
+    check_expressions(d, subdivisions)?
+    check_preferences(d)?
+    check_neighbors(d)?
+    check_proximity(d)?
+    check_geometry(d)?
+    check_grids(d)?
+    check_strategy(d)?
+    check_codes(d.subdivision_inclusions, subdivisions, "subdivisionInclusions")?
+    check_codes(d.subdivision_exclusions, subdivisions, "subdivisionExclusions")?
+    check_output(d)?
+    check_probabilities(d)?
+}
+
+priv fn refuse(message: str) -> Refused { Refused { message: message.clone() } }
+
+priv fn check_countries(d: vali.definition.Definition) fails { Refused } {
+    let named = d.country_codes.clone()
+    named.append_move(d.country_distribution.keys())
+    named.append_move(d.filters.countries.keys())
+    named.append_move(d.preferences.countries.keys())
+    let known = [c.code.clone() for c in vali.data.countries()]
+    let unknown = [code.clone() for code in vali.defaults.expand_countries(named, vali.data.map_weights("")) if !known.contains(code)]
+    if !unknown.is_empty() {
+        fail refuse("Invalid country code(s). Split multiple with ,\n${std.text.join(unknown, ", ")}")
+    }
+}
+
+priv fn check_distribution(d: vali.definition.Definition, subdivisions: Map<str, Vec<vali.data.Subdivision>>) fails { Refused } {
+    let without = [code.clone() for code in d.country_codes if !d.country_distribution.contains(code)]
+    if !without.is_empty() {
+        fail refuse("Countries in 'countryCodes' do not have country distribution weight. When specifying your own 'countryDistribution' all countries must be there. Add the following:\n${std.text.join(without, ", ")}")
+    }
+    let extra = [code.clone() for code in d.country_distribution.keys_view() if !d.country_codes.contains(code)]
+    if !extra.is_empty() {
+        fail refuse("Countries in 'countryDistribution' are not in 'countryCodes':\n${std.text.join(extra, ", ")}")
+    }
+    let total: i64 = 0
+    for weight in d.country_distribution.values_view() { total += weight.to_i64() }
+    if total == 0 {
+        fail refuse("The countries have no weight in 'countryDistribution', so there's nothing to share the locations by.")
+    }
+    d.subdivision_distribution.for_each { country, weights =>
+        if !d.country_codes.contains(country) {
+            fail refuse("$country specified in 'subdivisionDistribution' but the country is not included in 'countryCodes'")
+        }
+        for code in weights.keys_view() { check_code(country, code, subdivisions, "subdivisionDistribution")? }
+        let sum: i64 = 0
+        for weight in weights.values_view() { sum += weight.to_i64() }
+        if sum == 0 { fail refuse("The subdivisions of $country have no weight in 'subdivisionDistribution', so there's nothing to share its locations by.") }
+    }
+    let missing = [
+        "${vali.data.country_name(code)} / $code" for code in d.country_codes if !subdivisions.contains(code) && !d.strategy.single_countries.contains(code)
+    ]
+    if !missing.is_empty() {
+        fail refuse("Countries missing subdivisionDistribution\n${std.text.join(missing, "\n")}")
+    }
+}
+
+/// A subdivision has to be one of its country's.
+priv fn check_code(country: str, code: str, subdivisions: Map<str, Vec<vali.data.Subdivision>>, at: str) fails { Refused } {
+    let known: Vec<str> = []
+    if subdivisions.get_view(country) is .Some(found) {
+        for s in found.view_of() { known.push(s.code.clone()) }
+    }
+    if !known.contains(code) {
+        fail refuse("Subdivision code $code is not valid in $at\nMust be one of ${std.text.join(known, ", ")}")
+    }
+}
+
+priv fn check_codes(lists: Map<str, Vec<str>>, subdivisions: Map<str, Vec<vali.data.Subdivision>>, at: str) fails { Refused } {
+    lists.for_each { country, codes =>
+        for code in codes { check_code(country, code, subdivisions, at)? }
+    }
+}
+
+priv fn check_expressions(d: vali.definition.Definition, subdivisions: Map<str, Vec<vali.data.Subdivision>>) fails { Refused } {
+    let names = d.named_expressions.keys()
+    for name in names {
+        if !name.starts_with("$$$$") {
+            fail refuse("All named expressions must start with $$$$. $name does not.")
+        }
+        for other in names {
+            if other != name && other.contains(name) {
+                fail refuse("Named expression keys must not overlap. $other vs. $name")
+            }
+        }
+    }
+    d.filters.subdivisions.for_each { country, filters =>
+        for code in filters.keys_view() { check_code(country, code, subdivisions, "subdivisionLocationFilters")? }
+    }
+    d.filters.for_each { filter => check_filter(filter, false)? }?
+    d.preferences.for_each { preferences =>
+        for p in preferences { check_filter(p.expression, false)? }
+    }?
+    for n in d.neighbors { check_filter(n.expression, true)? }
+    d.preferences.for_each { preferences =>
+        for p in preferences {
+            for n in p.neighbors { check_filter(n.expression, true)? }
+        }
+    }?
+}
+
+/// An empty filter is fine: it accepts everything.
+priv fn check_filter(filter: str, allow_current: bool) fails { Refused } {
+    if filter == "" { return }
+    let scratch = vali.table.Schema {}
+    try { vali.expr.filter(filter, mut scratch, allow_current)?; () } catch {
+        vali.expr.Invalid { message } => fail Refused { message }
+    }
+}
+
+priv fn check_preferences(d: vali.definition.Definition) fails { Refused } {
+    d.preferences.for_each { preferences =>
+        let total: i64 = 0
+        let fills: u64 = 0
+        for p in preferences {
+            if p.percentage is .Some(share) {
+                total += share.to_i64()
+                if !p.fill && (share < 1 || share > 100) {
+                    fail refuse("Preference filter percentages must be between 1 and 100 or set fill to true")
+                }
+            }
+            if p.fill { fills += 1 }
+        }
+        if total > 100 {
+            fail refuse("The percentages of a list of location preference filters must sum to at most 100. Use * to match anything.")
+        }
+        if fills > 1 {
+            fail refuse("Only one entry in a list of location preference filters can have fill set to true.")
+        }
+    }?
+}
+
+const BOUNDS: [str; 7] = ["gte", "lte", "all", "none", "some", "percentage-gte", "percentage-lte"]
+
+priv fn check_neighbors(d: vali.definition.Definition) fails { Refused } {
+    for f in vali.definition.all_neighbor_filters(d) {
+        if f.radius <= 0 { fail refuse("All neighborFilters must have radius larger than 0.") }
+        if f.radius > 5000 {
+            fail refuse("Using neighborFilters with radius larger than 5000 is not supported due to performance reasons.")
+        }
+        if !is_one_of(f.bound, BOUNDS) {
+            fail refuse("neighborFilter bound (\"${f.bound}\") must be either 'gte' (greater than or equal) / 'lte' (less than or equal) / 'all' / 'none' / 'some' / 'percentage-gte' / 'percentage-lte'.")
+        }
+        let counts = f.bound == "gte" || f.bound == "lte" || f.bound.starts_with("percentage")
+        if f.limit is .Some(limit) {
+            if !counts { fail refuse("Do not set limit when using 'all' / 'none' / 'some' as bound.") }
+            if limit < 0 { fail refuse("Using neighborFilters with limit less than 0 is not supported.") }
+            if limit == 0 && f.bound.ends_with("gte") {
+                fail refuse("Using neighborFilters with limit 0 and bound 'gte'/'percentage-gte' does not have any effect since there are always 0 locations meeting the requirements. Did you mean bound 'lte'/'percentage-lte'?")
+            }
+            if limit > 100 && f.bound.starts_with("percentage") {
+                fail refuse("Using neighborFilters with limit bigger than 100 and bound 'percentage-gte'/'percentage-lte' is not supported.")
+            }
+        } else if counts {
+            fail refuse("neighborFilters with bound '${f.bound}' need a limit.")
+        }
+    }
+}
+
+priv fn is_one_of(text: str, options: [str]) -> bool {
+    for option in options {
+        if text == option { return true }
+    }
+    false
+}
+
+priv fn check_exists(path: str, used_in: str) needs { std.sys.Fs } fails { Refused } {
+    let found: Option<bool> = try std.sys.Fs.exists(path)
+    if !(found ?? false) { fail refuse("File $path used in $used_in does not exist.") }
+}
+
+priv fn check_proximity(d: vali.definition.Definition) needs { std.sys.Fs } fails { Refused } {
+    d.proximity.for_each { p => check_one_proximity(p)? }?
+    d.preferences.for_each { preferences =>
+        for p in preferences { check_one_proximity(p.proximity)? }
+    }?
+}
+
+priv fn check_one_proximity(p: vali.definition.Proximity) needs { std.sys.Fs } fails { Refused } {
+    if p.path == "" { return }
+    if p.radius <= 0 { fail refuse("Using a proximityFilter with radius less than 1 is not supported.") }
+    if p.radius > 30000 {
+        fail refuse("Using a proximityFilter with radius larger than 30000 is not supported due to performance reasons.")
+    }
+    check_exists(p.path, "a proximityFilter")?
+}
+
+priv fn check_geometry(d: vali.definition.Definition) needs { std.sys.Fs } fails { Refused } {
+    d.geometry.for_each { filters => check_geometry_list(filters)? }?
+    d.preferences.for_each { preferences =>
+        for p in preferences { check_geometry_list(p.geometry)? }
+    }?
+}
+
+priv fn check_geometry_list(filters: Vec<vali.definition.GeometryFilter>) needs { std.sys.Fs } fails { Refused } {
+    for f in filters {
+        if f.built_in == "" { check_exists(f.path, "a geometryFilter")? }
+        if f.combination != "union" && f.combination != "intersection" {
+            fail refuse("Only union/intersection can be used as values for combinationMode.")
+        }
+        if f.inclusion != "" && f.inclusion != "include" && f.inclusion != "exclude" {
+            fail refuse("Only exclude/include can be used as values for inclusionMode.")
+        }
+    }
+}
+
+priv fn check_grids(d: vali.definition.Definition) needs { std.sys.Fs } fails { Refused } {
+    d.grids.for_each { key, path =>
+        let plain = key != ""
+        for c: u32 in key.chars() {
+            let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !fits && c < 128 { plain = false }
+        }
+        if !plain { fail refuse("'$key' in gridFiles must be letters, digits, '_' or '-'.") }
+        check_exists(path, "gridFiles")?
+    }
+}
+
+priv fn check_strategy(d: vali.definition.Definition) fails { Refused } {
+    let s = d.strategy.clone()
+    if !is_one_of(s.key, STRATEGIES) {
+        fail refuse("distributionStrategy.key must be one of ${std.text.join(STRATEGIES.to_vec(), ", ")}.")
+    }
+    let evenly = s.key == "EvenlyByDistanceWithinCountry"
+    if s.goal <= 0 && s.key == "FixedCountByMaxMinDistance" { fail refuse("locationCountGoal must be greater than zero.") }
+    if s.goal > 1000000 { fail refuse("locationCountGoal cannot be greater than 1,000,000.") }
+    if s.key == "FixedCountByMaxMinDistance" { check_distance(s.min_min_distance, "minMinDistance")? }
+    if s.key == "MaxCountByFixedMinDistance" || evenly { check_distance(s.fixed_min_distance, "fixedMinDistance")? }
+    if s.key == "FixedCountByCoverageDensity" {
+        if s.density_tuning < 0.01 || s.density_tuning > 1.0 {
+            fail refuse("coverageDensityTuningFactor must be between 0.01 and 1. 0.05 is close to \"no tuning\", 0.5 favors areas with less coverage. 1 completely swaps large and small. Default is 0.6")
+        }
+        if s.density_cluster_size < 1 || s.density_cluster_size > 6 {
+            fail refuse("coverageDensityClusterSize must be between 1 and 6. Default is 3.")
+        }
+    }
+}
+
+priv fn check_distance(distance: i32, name: str) fails { Refused } {
+    let choices: Vec<str> = []
+    for choice in vali.distances.DISTANCES {
+        if choice == distance { return }
+        choices.push("$choice")
+    }
+    fail refuse("$name must be one of ${std.text.join(choices, ", ")}")
+}
+
+priv fn check_output(d: vali.definition.Definition) fails { Refused } {
+    check_heading(d.output.heading)?
+    for heading in d.output.country_headings.values_view() { check_heading(heading)? }
+    try { vali.verify.options(d.output)?; vali.verify.condition(d.output)?; () } catch {
+        vali.verify.Invalid { message } => fail Refused { message }
+    }
+}
+
+priv fn check_heading(heading: str) fails { Refused } {
+    if heading == "" { return }
+    let scratch = vali.table.Schema {}
+    try { vali.expr.number(heading, mut scratch)?; () } catch {
+        vali.expr.Invalid { message } => fail Refused { message: "Invalid heading expression $heading\n$message" }
+    }
+}
+
+priv fn check_probabilities(d: vali.definition.Definition) fails { Refused } {
+    d.probability.for_each { p =>
+        if !p.overrides.is_empty() && p.default_weight <= 0 { fail refuse("defaultWeight must be larger than 0.") }
+        for o in p.overrides {
+            if o.weight <= 0 { fail refuse("locationProbability.weight must be larger than 0.") }
+            if o.expression == "" { fail refuse("Expressions/filters cannot be empty.") }
+            check_filter(o.expression, false)?
+        }
+    }?
+}

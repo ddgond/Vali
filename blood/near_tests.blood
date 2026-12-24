@@ -1,0 +1,74 @@
+namespace vali.near
+
+/// Points spread at random over a small area, with their row as their node.
+priv fn scatter(n: u64, lat: f64, lng: f64, size: f64, seed: u64) -> (Vec<u32>, Vec<i64>, Vec<f64>, Vec<f64>) {
+    let rng = std.rand.seeded(seed)
+    let (rows, nodes, lats, lngs): (Vec<u32>, Vec<i64>, Vec<f64>, Vec<f64>) = ([], [], [], [])
+    for i in 0..n {
+        rows.push(i.to_u32())
+        nodes.push(i.to_i64())
+        lats.push(lat + rng.unit() * size)
+        lngs.push(lng + rng.unit() * size * 2.0)
+    }
+    (rows, nodes, lats, lngs)
+}
+
+/// What `count_near` should give, from comparing every pair.
+priv fn slow_count(cells: vali.geo.Cells, places: Index, points: Index, radius: i32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..places.len() {
+        let found: u32 = 0
+        let (row, col) = (cells.row(places.lat[i]), cells.col(places.lng[i]))
+        for j in 0..points.len() {
+            let (r, c) = (cells.row(points.lat[j]), cells.col(points.lng[j]))
+            let adjacent = r + 1 >= row && r <= row + 1 && c + 1 >= col && c <= col + 1
+            if adjacent && places.nodes[i] != points.nodes[j] && vali.geo.closer_than(places.lat[i], places.lng[i], points.lat[j], points.lng[j], radius.to_f64() * radius.to_f64()) { found += 1 }
+        }
+        out.push(found)
+    }
+    out
+}
+
+priv fn check_counts(precision: vali.geo.Precision, lat: f64, lng: f64, size: f64, radius: i32) needs { std.tasks.Tasks } {
+    let (rows, nodes, lats, lngs) = scatter(600, lat, lng, size, 7)
+    let all = build(precision, rows, nodes, lats, lngs)
+    let good = [row % 3 == 0 for row in all.rows]
+    let some = all.only(good)
+    let expected = slow_count(vali.geo.Cells.of(precision), some, all, radius)
+    assert count_near(some, all, radius, std.u64.MAX) == expected
+    let limited = count_near(some, all, radius, 5)
+    let total: u32 = 0
+    for i in 0..expected.len() {
+        assert (limited[i] >= 5) == (expected[i] >= 5) && (expected[i] >= 5 || limited[i] == expected[i])
+        total += expected[i]
+    }
+    assert total > 0
+    let (east, others): (Vec<u32>, Vec<u32>) = (Vec.filled(some.len(), 0), Vec.filled(some.len() - 10, 0))
+    count_some(some, 0, all, radius, std.u64.MAX, mut east) { i, j => all.lng[j] > some.lng[i] }
+    count_some(some, 10, all, radius, std.u64.MAX, mut others) { i, j => all.lng[j] <= some.lng[i] }
+    for i in 0..others.len() { assert east[i + 10] + others[i] == expected[i + 10] }
+}
+
+test "counts are the same as comparing every pair" {
+    provide { std.tasks.Tasks.Deterministic } {
+        check_counts(.Six, 48.0, 16.0, 0.05, 500)
+        check_counts(.Six, 48.0, 16.0, 0.02, 100)
+        check_counts(.Five, 48.0, 16.0, 0.2, 3000)
+        check_counts(.Four, 48.0, 16.0, 2.0, 25000)
+        // Across the equator and the prime meridian.
+        check_counts(.Six, -0.01, -0.01, 0.03, 500)
+        // So far north that the radius is wider than a cell.
+        check_counts(.Six, 70.0, 25.0, 0.05, 500)
+        check_counts(.Five, 60.0, 10.0, 0.2, 5000)
+    }
+}
+
+test "a location is not its own neighbour" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let twice = build(.Six, [0, 1, 2], [5, 5, 6], [48.0, 48.0, 48.0], [16.0, 16.0, 16.0])
+        assert count_near(twice, twice, 100, 100) == [1, 1, 2]
+        // Points without nodes always count.
+        let places = build(.Six, [0], [], [48.0], [16.0])
+        assert count_near(twice, places, 100, 100) == [1, 1, 1]
+    }
+}

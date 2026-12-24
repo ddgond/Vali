@@ -1,0 +1,83 @@
+namespace vali.distribute
+
+priv fn scatter(n: u64, lat: f64, lng: f64, size: f64, seed: u64) -> Points {
+    let rng = std.rand.seeded(seed)
+    let p = Points {}
+    for _ in 0..n { p.push(lat + rng.unit() * size, lng + rng.unit() * size) }
+    p
+}
+
+/// What `place` should give, from comparing with every point picked before.
+priv fn slow_place(points: Points, taken: Points, goal: u64, distance: i32) -> Vec<u32> {
+    let limit = distance.to_f64() * distance.to_f64()
+    let near = taken.clone()
+    let picked: Vec<u32> = []
+    for i in 0..points.len() {
+        if picked.len() == goal { break }
+        let free = true
+        for j in 0..near.len() {
+            if vali.geo.closer_than(near.lat[j], near.lng[j], points.lat[i], points.lng[i], limit) { free = false }
+        }
+        if free {
+            near.push(points.lat[i], points.lng[i])
+            picked.push(i.to_u32())
+        }
+    }
+    picked
+}
+
+test "picking is the same as comparing with every pick" {
+    for (lat, size) in [(48.0f64, 0.05f64), (-0.02f64, 0.05f64), (69.0f64, 1.0f64), (-34.0f64, 5.0f64)] {
+        let points = scatter(1500, lat, 16.0, size, 3)
+        let taken = scatter(20, lat, 16.0, size, 4)
+        for distance in [25i32, 100, 1000, 20000] {
+            assert place(points, taken, 2000, distance) == slow_place(points, taken, 2000, distance)
+            assert place(points, Points {}, 40, distance) == slow_place(points, Points {}, 40, distance)
+        }
+    }
+}
+
+test "spreading finds the greatest distance with enough points" {
+    let points = scatter(3000, 48.0, 16.0, 1.0, 6)
+    let (picked, distance) = spread(points, Points {}, 100, 25)
+    assert picked.len() == 100
+    let next: i32 = 0
+    for d in vali.distances.DISTANCES {
+        if d > distance && next == 0 { next = d }
+    }
+    assert slow_place(points, Points {}, 100, next).len() < 100
+    // It never goes below the least distance.
+    let (few, distance) = spread(points, Points {}, 3000, 5000)
+    assert few.len() < 3000 && few.len() > 0 && distance == 5000
+    let (none, distance) = spread(Points {}, Points {}, 5, 25)
+    assert none.is_empty() && distance == 0
+    assert spread(points, Points {}, 0, 25).0.is_empty()
+}
+
+test "even placement fills every cell" {
+    let points = scatter(2000, 48.0, 16.0, 0.1, 8)
+    let picked = place_evenly(points, 500)
+    for a in picked {
+        for b in picked {
+            assert a == b || !vali.geo.closer_than(points.lat[a.to_u64()], points.lng[a.to_u64()], points.lat[b.to_u64()], points.lng[b.to_u64()], 250000.0)
+        }
+    }
+    assert picked.len() > 100
+}
+
+test "groups come in the order they first appear" {
+    assert groups([7, 3, 7, 9, 3]) == [[0, 2], [1, 4], [3]]
+}
+
+test "weights make points come earlier" {
+    let rng = std.rand.seeded(9)
+    let heavy_first: u64 = 0
+    for _ in 0..500 {
+        let order = random_order(2, [1, 9], mut rng)
+        if order[0] == 1 { heavy_first += 1 }
+    }
+    assert heavy_first > 420 && heavy_first < 480
+    let order = random_order(100, [], mut rng)
+    order.sort_unstable_by { a, b => a.cmp(b) }
+    assert order[0] == 0 && order[99] == 99
+}

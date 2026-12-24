@@ -1,0 +1,75 @@
+/// How the commands that list things show them.
+namespace vali.print
+
+/// A column of a table.
+pub struct Column {
+    pub heading: str
+    /// Whether it's for numbers, which line up on the right.
+    pub right: bool = false
+}
+
+/// Prints something that nothing depends on: if nobody can read it, the work goes on. On a terminal
+/// it takes the place of what `progress` showed.
+pub fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(if std.sys.Stdio.is_tty(1) { "\r\x1b[K$text" } else { text.clone() }) ?? ()
+}
+
+/// Shows on a terminal how far something has come, instead of what was shown last.
+pub fn progress(text: str) needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(1) { say(text) }
+}
+
+/// Rows of cells in a frame.
+pub fn table(columns: Vec<Column>, rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = [std.text.str_width(c.heading) for c in columns]
+    for row in rows {
+        for i in 0..row.len() { widths[i] = std.num.max(widths[i], std.text.str_width(row[i])) }
+    }
+    let out = rule(widths, "┌", "┬", "┐")
+    out.push(line(columns, widths, [c.heading.clone() for c in columns]))
+    if !rows.is_empty() { out.push(rule(widths, "├", "┼", "┤")) }
+    for row in rows { out.push(line(columns, widths, row)) }
+    out.push(rule(widths, "└", "┴", "┘"))
+    out
+}
+
+priv fn rule(widths: Vec<u64>, start: str, middle: str, end: str) -> str {
+    let out = start.clone()
+    for i in 0..widths.len() {
+        if i > 0 { out.push(middle) }
+        out.push(std.text.repeat("─", widths[i] + 2))
+    }
+    out.push(end)
+    out.push("\n")
+    out
+}
+
+priv fn line(columns: Vec<Column>, widths: Vec<u64>, cells: Vec<str>) -> str {
+    let out = "│"
+    for i in 0..columns.len() {
+        let space = std.text.repeat(" ", widths[i] - std.text.str_width(cells[i]))
+        out.push(if columns[i].right { " $space${cells[i]} │" } else { " ${cells[i]}$space │" })
+    }
+    out.push("\n")
+    out
+}
+
+/// Numbers by name, as a JSON object with an object in it for each group.
+pub fn json(groups: Vec<(str, Vec<(str, i64)>)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    for g in 0..groups.len() {
+        out.push_str("   ")
+        vali.text.push_json_str(mut out, groups[g].0)
+        out.push_str(": {\n")
+        let members = groups[g].1.len()
+        for i in 0..members {
+            out.push_str("      ")
+            vali.text.push_json_str(mut out, groups[g].1[i].0)
+            out.push_str(": ${groups[g].1[i].1}${if i + 1 < members { "," } else { "" }}\n")
+        }
+        out.push_str("   }${if g + 1 < groups.len() { "," } else { "" }}\n")
+    }
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
