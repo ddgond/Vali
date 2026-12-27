@@ -5,6 +5,9 @@ namespace vali.settings
 /// The environment variable that says where the data is, whatever the settings do.
 pub const FOLDER_VARIABLE: str = "VALI_DOWNLOAD_FOLDER"
 
+/// The environment variable that makes the random choices the same each time.
+pub const SEED_VARIABLE: str = "VALI_SEED"
+
 /// The settings can't be used.
 @derive(Eq, Show)
 pub struct Invalid {
@@ -72,6 +75,18 @@ priv fn push_text(mut out: std.bytes.Bytes, text: Option<str>) {
         .Some(t) => vali.text.push_json_str(mut out, t)
         .None => out.push_str("null")
     }
+}
+
+/// What the random choices start from: what the environment says, so that the same definition and data
+/// give the same map, or else something new each time.
+pub fn seed() -> u64 needs { std.sys.Env, std.sys.Random } fails { Invalid } {
+    if std.sys.Env.var_non_empty(SEED_VARIABLE) is .Some(text) {
+        let number: Option<i64> = try std.num.parse_i64(text)
+        if number is .Some(n) { if n >= 0 { return n.to_u64() } }
+        fail Invalid { message: "$SEED_VARIABLE must be a whole number from 0, not $text." }
+    }
+    let drawn: Option<u64> = try std.rand.below(std.u64.MAX)
+    drawn ?? 0
 }
 
 /// The folder with a folder of data for each country: what the environment says, else the settings,

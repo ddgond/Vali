@@ -94,12 +94,15 @@ test "every strategy makes its map" {
     assert latitudes(made.locations) == "47.06 47.05 47.16 47.18"
 }
 
-test "without a fixed order, each seed gives its own map" {
+test "each seed gives its own map, and always the same one" {
     let seen: Vec<str> = []
     for seed in 0u64..30 {
         let made = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 1, "minMinDistance": 25},
             "subdivisionDistribution": {"LI": {"LI-07": 1}}"#, .Some(seed))?
         assert made.subdivisions.starts_with("LI-07\t1\t1\t")
+        let again = make_map(r#""distributionStrategy": {"key": "FixedCountByMaxMinDistance", "locationCountGoal": 1, "minMinDistance": 25},
+            "subdivisionDistribution": {"LI": {"LI-07": 1}}"#, .Some(seed))?
+        assert again.locations == made.locations
         let picked = latitudes(made.locations)
         if !seen.contains(picked) { seen.push(picked) }
     }

@@ -111,8 +111,7 @@ priv fn run(command: Command) -> u8 needs { http.Client, std.sys.Clock, std.sys.
         }
         .Generate { file } => return generate(file)?
         .LiveGenerate { file } => {
-            let seed: Option<u64> = if is_deterministic() { .Some(0) } else { try std.rand.below(std.u64.MAX) }
-            let options = vali.live.Options { data: vali.settings.data_folder(settings()?), seed: seed ?? 0 }
+            let options = vali.live.Options { data: vali.settings.data_folder(settings()?), seed: if is_deterministic() { 0 } else { seed()? } }
             try { vali.live.run(file, options)? } catch { vali.live.Stopped { message } => fail Failed { message } }
         }
         .Countries { countries, distribution, text } => {
@@ -139,7 +138,7 @@ priv fn run(command: Command) -> u8 needs { http.Client, std.sys.Clock, std.sys.
             show("Created $path\n")
         }
         .DistributeFromFile { file, distance, overwrite, output_path } => {
-            let options = vali.spacing.Options { file: file.clone(), distance, output: output_path.clone(), overwrite, deterministic: is_deterministic() }
+            let options = vali.spacing.Options { file: file.clone(), distance, output: output_path.clone(), overwrite, deterministic: is_deterministic(), seed: seed()? }
             let text = try { vali.spacing.run(options)? } catch { vali.spacing.Failed { message } => fail Failed { message } }
             show("$text\n")
         }
@@ -200,7 +199,7 @@ priv fn countries_to_download() -> str needs { std.sys.Stdio } fails { Failed } 
     }
 }
 
-/// Whether everything should come out the same each time.
+/// Whether to leave nothing to chance, as the .NET version can. Both then make the same map.
 priv fn is_deterministic() -> bool needs { std.sys.Env } { std.sys.Env.var_non_empty("VALI_DETERMINISTIC") == .Some("1") }
 
 priv fn show(text: str) needs { std.sys.Stdio } {
@@ -212,17 +211,20 @@ priv fn settings() -> vali.settings.Settings needs { std.sys.Fs, std.sys.Env } f
     try { vali.settings.read()? } catch { vali.settings.Invalid { message } => fail Failed { message } }
 }
 
+priv fn seed() -> u64 needs { std.sys.Env, std.sys.Random } fails { Failed } {
+    try { vali.settings.seed()? } catch { vali.settings.Invalid { message } => fail Failed { message } }
+}
+
 priv fn keep(settings: vali.settings.Settings) needs { std.sys.Fs, std.sys.Env } fails { Failed } {
     try { vali.settings.write(settings)? } catch { std.sys.IoError { .. } => fail Failed { message: "${vali.settings.path()} can't be written." } }
 }
 
 priv fn generate(file: str) -> u8 needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { Failed } {
-    let seed: Option<u64> = try std.rand.below(std.u64.MAX)
     let settings = settings()?
     let options = vali.generate.Options {
         data: vali.settings.data_folder(settings)
         deterministic: is_deterministic()
-        seed: seed ?? 0
+        seed: seed()?
         parallelism: settings.parallelism
     }
     try {

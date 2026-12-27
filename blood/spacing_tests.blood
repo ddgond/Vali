@@ -2,7 +2,7 @@ namespace vali.spacing
 
 /// What's left of a list, or why nothing is.
 priv fn left(name: str, content: str, distance: i64) -> str {
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs } {
         try {
             std.sys.Fs.write(name, std.bytes.of_str(content))?
             run(Options { file: name.clone(), distance, output: .Some("/out.json"), deterministic: true })?
@@ -32,7 +32,7 @@ test "a list can be CSV" {
 test "problems are explained" {
     assert left("/list.json", "[{\"lat\": 1", 100).starts_with("/list.json can't be used. Expected ")
     assert left("/list.json", "[]", 0) == "The distance must be from 1 to 20,037,508 metres."
-    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs } {
         std.sys.Fs.write("/a.json", std.bytes.of_str("[]"))?
         run(Options { file: "/a.json", distance: 5 })?
         let message = try { run(Options { file: "/a.json", distance: 5 })? } catch { Failed { message } => message }

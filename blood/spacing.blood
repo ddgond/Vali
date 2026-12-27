@@ -20,6 +20,8 @@ pub struct Options {
     pub overwrite: bool = false
     /// Whether earlier locations go before later ones, instead of a random order.
     pub deterministic: bool = false
+    /// What the random order starts from.
+    pub seed: u64 = 0
 }
 
 /// Locations and how each is written.
@@ -29,7 +31,7 @@ priv struct List {
 }
 
 /// Writes the list, and says how it went.
-pub fn run(o: Options) -> str needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+pub fn run(o: Options) -> str needs { std.sys.Fs } fails { Failed } {
     if o.distance < 1 || o.distance > FURTHEST { fail Failed { message: "The distance must be from 1 to ${vali.text.thousands(FURTHEST)} metres." } }
     let output = output_path(o.file, o.output.clone())
     let exists: Option<bool> = try std.sys.Fs.exists(output)
@@ -38,10 +40,7 @@ pub fn run(o: Options) -> str needs { std.sys.Fs, std.sys.Random } fails { Faile
     let list = if o.file.ends_with(".csv") { read_csv(o.file, bytes)? } else { read_json(o.file, bytes)? }
 
     let order: Vec<u32> = Vec.from_fn(list.json.len()) { i => i.to_u32() }
-    if !o.deterministic {
-        let seed: Option<u64> = try std.rand.below(std.u64.MAX)
-        order = vali.distribute.random_order(list.json.len(), [], mut std.rand.seeded(seed ?? 0))
-    }
+    if !o.deterministic { order = vali.distribute.random_order(list.json.len(), [], mut std.rand.seeded(o.seed)) }
     let kept = [order[i.to_u64()] for i in vali.distribute.place_evenly(list.points.select(order), o.distance.to_i32())]
     kept.sort_unstable()
     let out = std.bytes.Bytes.new()

@@ -37,3 +37,19 @@ test "damaged settings aren't taken for no settings" {
         assert message == "/usr/share/Vali/application-settings.json isn't valid JSON. Delete it and try again."
     }
 }
+
+test "a seed is a whole number, and without one it's another each time" {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed } {
+        let drawn = seed()?
+        for (text, wanted) in [("0", 0u64), ("7", 7u64), ("9223372036854775807", 9223372036854775807u64)] {
+            std.sys.Env.Test.set(SEED_VARIABLE, text)
+            assert seed()? == wanted
+            assert seed()? != drawn
+        }
+        for text in ["-1", "1.5", "abc", "9223372036854775808"] {
+            std.sys.Env.Test.set(SEED_VARIABLE, text)
+            let message = try { seed()?; "" } catch { Invalid { message } => message }
+            assert message == "VALI_SEED must be a whole number from 0, not $text."
+        }
+    }
+}

@@ -20,7 +20,9 @@ blood test
 
 It looks for the data where the .NET version does: in `VALI_DOWNLOAD_FOLDER`, then in the folder from `vali set-download-folder`, then in the default one.
 
-With `VALI_DETERMINISTIC=1` a definition always gives the same map, and it's the map that the .NET version gives, byte for byte. There's one exception: with location probabilities, the .NET version still picks at random for `EvenlyByDistanceWithinCountry` and for countries in `treatCountriesAsSingleSubdivision`.
+With `VALI_SEED=1`, or any other whole number, the same definition and data always give the same map. Its locations are still picked at random, and every seed gives a different map.
+
+`VALI_DETERMINISTIC=1` is only for comparing the two versions: both then make the same map, byte for byte. It isn't for maps to play, because it leaves nothing to chance. It ignores location probabilities and takes the oldest OpenStreetMap nodes first, which gives far more main roads. There's one exception: with location probabilities, the .NET version still picks at random for `EvenlyByDistanceWithinCountry` and for countries in `treatCountriesAsSingleSubdivision`.
 
 ## Speed
 
